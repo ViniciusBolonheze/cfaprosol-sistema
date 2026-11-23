@@ -6044,3 +6044,21 @@ img.mv3-academy-logo{width:30px;height:30px;object-fit:contain;border-radius:4px
 .ct-bar.min{background:#d5a4b2;margin-bottom:2px}.ct-legend .ct-key-max{color:#71142f}.ct-legend .ct-key-max+span{color:#b58100}
 
 .ct-legend .ct-key-min{color:#b37e8e}
+
+
+/* Prancheta: listas de projetos acessíveis também em telas pequenas. */
+#tp-proj-lista {
+    box-sizing: border-box;
+    max-height: calc(100vh - 24px);
+    max-height: calc(100dvh - 24px);
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    -webkit-overflow-scrolling: touch;
+    scrollbar-width: auto;
+    scrollbar-color: #f9c614 #2a323c;
+}
+#tp-proj-lista::-webkit-scrollbar { width: 10px; }
+#tp-proj-lista::-webkit-scrollbar-track { background: #2a323c; border-radius: 8px; }
+#tp-proj-lista::-webkit-scrollbar-thumb { background: #f9c614; border: 2px solid #2a323c; border-radius: 8px; }
+#tp-proj-lista .tp-proj-item span { min-width: 0; overflow-wrap: anywhere; }

@@ -2955,10 +2955,57 @@ function exportarConvocacaoPDF(){
 
 function abrirArbitragemConvocacao(){
  const salvo=JSON.parse(localStorage.getItem('prosol_cfa_escalacao_v1')||'{}');
- const lista=Object.keys(salvo).map(i=>{const r=excelData[i]||{};const nomeKey=Object.keys(r).find(k=>k.toLowerCase().includes('nome completo'))||Object.keys(r).find(k=>k.toLowerCase()==='nome');const apelidoKey=Object.keys(r).find(k=>k.toLowerCase().includes('apelido'));const dataKey=Object.keys(r).find(k=>k.toLowerCase().includes('nascimento'));return{numero:salvo[i].numero||'',nome:nomeKey?r[nomeKey]||'':'',apelido:apelidoKey?r[apelidoKey]||'':'',nascimento:dataKey?convertExcelDate(r[dataKey]):''}}).sort((a,b)=>String(a.nome).localeCompare(String(b.nome),'pt-BR'));
+ const esc=valor=>String(valor??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+ const preenchido=v=>v!==undefined&&v!==null&&String(v).trim()!==''&&String(v).trim()!=='-';
+ function dataDoTeste(valor){
+  const s=String(convertExcelDate(valor)||'').trim();
+  let m=s.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})$/);
+  if(m){const d=+m[1],mes=+m[2],ano=+m[3],t=Date.UTC(ano,mes-1,d),x=new Date(t);return x.getUTCFullYear()===ano&&x.getUTCMonth()===mes-1&&x.getUTCDate()===d?t:null;}
+  m=s.match(/^(\d{4})-(\d{2})-(\d{2})(?:$|T)/);
+  if(m){const ano=+m[1],mes=+m[2],d=+m[3],t=Date.UTC(ano,mes-1,d),x=new Date(t);return x.getUTCFullYear()===ano&&x.getUTCMonth()===mes-1&&x.getUTCDate()===d?t:null;}
+  return null;
+ }
+ function medidasUltimoTeste(row){
+  // Procura a medida mais recente disponível para cada campo, sem alterar o cadastro.
+  const indices=new Set();
+  const campo=/^(?:data|altura|peso|alturasentado|alturapredita|percentualgordura|nivel|distancia|melhorsalto|agilidade|aceleraçãofinal|aceleracaofinal|velocidadefinal|dobras[1-4]_|salto[1-3]_|aceleração[1-7]_|aceleracao[1-7]_|velocidade[1-7]_|volta[12]_)_?(\d+)$/i;
+  for(const [key,value] of Object.entries(row||{})){
+   const m=String(key).trim().match(campo);
+   if(m&&preenchido(value)&&Number(m[1])>0)indices.add(Number(m[1]));
+  }
+  if(!indices.size)return {peso:'—',altura:'—'};
+  const testes=[...indices].map(numero=>({numero,data:dataDoTeste(valorAvaliacao(row,'Data',numero))}));
+  // Datas válidas definem a ordem; avaliações sem data usam a numeração como referência.
+  const ordem=testes.filter(t=>t.data!==null).sort((a,b)=>b.data-a.data||b.numero-a.numero);
+  for(const t of testes.filter(t=>t.data===null).sort((a,b)=>b.numero-a.numero)){
+   const pos=ordem.findIndex(x=>x.numero<t.numero);
+   if(pos<0)ordem.push(t);else ordem.splice(pos,0,t);
+  }
+  function medidaMaisRecente(base){
+   for(const teste of ordem){
+    const valor=valorAvaliacao(row,base,teste.numero);
+    if(!preenchido(valor))continue;
+    const texto=String(valor).trim();
+    // Valores vazios, zero, inválidos ou negativos não substituem uma medida anterior válida.
+    if(!/^(?:\d+(?:[.,]\d+)?|[.,]\d+)$/.test(texto))continue;
+    const numero=Number(texto.replace(',','.'));
+    if(Number.isFinite(numero)&&numero>0)return texto;
+   }
+   return '—';
+  }
+  return {peso:medidaMaisRecente('peso'),altura:medidaMaisRecente('Altura')};
+ }
+ const lista=Object.keys(salvo).map(i=>{
+  const r=excelData[i]||{};
+  const nomeKey=Object.keys(r).find(k=>k.toLowerCase().includes('nome completo'))||Object.keys(r).find(k=>k.toLowerCase()==='nome');
+  const apelidoKey=Object.keys(r).find(k=>k.toLowerCase().includes('apelido'));
+  const dataKey=Object.keys(r).find(k=>k.toLowerCase().includes('nascimento'));
+  const medidas=medidasUltimoTeste(r);
+  return {numero:salvo[i].numero||'',nome:nomeKey?r[nomeKey]||'':'',apelido:apelidoKey?r[apelidoKey]||'':'',nascimento:dataKey?convertExcelDate(r[dataKey]):'',...medidas};
+ }).sort((a,b)=>String(a.nome).localeCompare(String(b.nome),'pt-BR'));
  const w=window.open('','_blank','width=800,height=800');if(!w)return;
- const linhas=lista.map(a=>`<tr><td>${a.numero}</td><td>${a.nome}</td><td>${a.apelido}</td><td>${a.nascimento}</td></tr>`).join('');
- w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Arbitragem</title><style>@page{size:A4 portrait;margin:8mm}*{box-sizing:border-box}body{font-family:Arial;margin:0}.ficha{border:1px solid #111;min-height:0;height:auto}.cab{height:38mm;border-bottom:1px solid #111;display:flex;align-items:center;padding:8px 20px;gap:100px}.cab img{width:32mm;height:32mm;object-fit:contain}.cab h1{font-size:28px;margin:0}.tab{width:100%;border-collapse:collapse;table-layout:fixed;font-size:10px}.tab th{text-align:left;border-bottom:1px solid #111;padding:4px}.tab td{height:15px;border-bottom:1px dotted #111;border-right:1px dotted #111;padding:2px 4px}.tab th:nth-child(1),.tab td:nth-child(1){width:11%;font-weight:bold}.tab th:nth-child(2),.tab td:nth-child(2){width:46%;font-weight:bold}.tab th:nth-child(2),.tab td:nth-child(2){width:46%}.tab th:nth-child(3),.tab td:nth-child(3){width:23%}.tab th:nth-child(4),.tab td:nth-child(4){width:20%}</style></head><body><div class="ficha"><div class="cab"><img src="logo.png"><h1>CFA Prosol</h1></div><table class="tab"><thead><tr><th>Número</th><th>Nome Completo</th><th>Apelido</th><th>Data Nasc.</th></tr></thead><tbody>${linhas}</tbody></table></div><script>window.onload=()=>setTimeout(()=>window.print(),500)<\/script></body></html>`);w.document.close();
+ const linhas=lista.map(a=>`<tr><td>${esc(a.numero)}</td><td>${esc(a.nome)}</td><td>${esc(a.apelido)}</td><td>${esc(a.nascimento)}</td><td>${esc(a.peso)}</td><td>${esc(a.altura)}</td></tr>`).join('');
+ w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>Arbitragem</title><style>@page{size:A4 portrait;margin:8mm}*{box-sizing:border-box}body{font-family:Arial;margin:0}.ficha{border:1px solid #111;min-height:0;height:auto}.cab{height:38mm;border-bottom:1px solid #111;display:flex;align-items:center;padding:8px 20px;gap:100px}.cab img{width:32mm;height:32mm;object-fit:contain}.cab h1{font-size:28px;margin:0}.tab{width:100%;border-collapse:collapse;table-layout:fixed;font-size:10px}.tab th{text-align:left;border-bottom:1px solid #111;padding:4px;overflow-wrap:anywhere}.tab td{height:15px;border-bottom:1px dotted #111;border-right:1px dotted #111;padding:2px 4px;overflow-wrap:anywhere}.tab th:nth-child(1),.tab td:nth-child(1){width:9%;font-weight:bold}.tab th:nth-child(2),.tab td:nth-child(2){width:35%;font-weight:bold}.tab th:nth-child(3),.tab td:nth-child(3){width:18%}.tab th:nth-child(4),.tab td:nth-child(4){width:16%}.tab th:nth-child(5),.tab td:nth-child(5){width:11%}.tab th:nth-child(6),.tab td:nth-child(6){width:11%}tr{break-inside:avoid;page-break-inside:avoid}</style></head><body><div class="ficha"><div class="cab"><img src="logo.png"><h1>CFA Prosol</h1></div><table class="tab"><thead><tr><th>Número</th><th>Nome Completo</th><th>Apelido</th><th>Data Nasc.</th><th>Peso (kg)</th><th>Altura (m)</th></tr></thead><tbody>${linhas}</tbody></table></div><script>window.onload=()=>setTimeout(()=>window.print(),500)<\/script></body></html>`);w.document.close();
 }
 
 function abrirMinutagemConvocacao(){
@@ -15309,11 +15356,13 @@ const CT_CATS=['sub11','sub12','sub13','sub16'];
 let ctUi={coord:null,diario:null,relatorio:null};
 function ctEsc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function ctClone(v){return JSON.parse(JSON.stringify(v));}
+function ctFisicoIndividual(a){return !!a&&a.sec==='fisico'&&['f_core','f_mob'].includes(a.id);}
+function ctAjustarIndividuais(cfg){if(cfg&&Array.isArray(cfg.itens))cfg.itens.forEach(a=>{if(ctFisicoIndividual(a))a.grupo='';});return cfg;}
 function ctId(){return 'a_'+Date.now().toString(36)+'_'+Math.random().toString(36).slice(2,11);}
 function ctConfigPadrao(){
  const grupos=[{id:'f1',sec:'fisico',nome:'Coordenativo + Agilidade + Velocidade',meta:60},{id:'f2',sec:'fisico',nome:'Força + Potência + Propriocepção + Pliometria',meta:30},{id:'f3',sec:'fisico',nome:'Outros',meta:10},{id:'g1',sec:'geral',nome:'Técnica individual / Analítico',min:30,max:40},{id:'g2',sec:'geral',nome:'Tática / Comportamental / Coletivo / Jogo',min:50,max:70}];
  const itens=[
-  ['f_coord','fisico','Coordenativo','f1',null],['f_agil','fisico','Agilidade','f1',null],['f_vel','fisico','Velocidade','f1',null],['f_mms','fisico','MMS','f2',null],['f_mmi','fisico','MMI','f2',null],['f_mmitrans','fisico','MMI + Transferência','f2',null],['f_plio','fisico','Pliometria','f2',null],['f_pot','fisico','Potência','f2',null],['f_prop','fisico','Propriocepção','f2',null],['f_res','fisico','Resistência + HIT','f3',null],['f_mob','fisico','Mobilidade','f3',null],['f_core','fisico','Core','f3',null],
+  ['f_coord','fisico','Coordenativo','f1',null],['f_agil','fisico','Agilidade','f1',null],['f_vel','fisico','Velocidade','f1',null],['f_mms','fisico','MMS','f2',null],['f_mmi','fisico','MMI','f2',null],['f_mmitrans','fisico','MMI + Transferência','f2',null],['f_plio','fisico','Pliometria','f2',null],['f_pot','fisico','Potência','f2',null],['f_prop','fisico','Propriocepção','f2',null],['f_res','fisico','Resistência + HIT','f3',null],['f_mob','fisico','Mobilidade','',null],['f_core','fisico','Core','',null],
   ['g_anal','geral','Analítico','g1',null],['g_tec','geral','Técnica individual','g1',null],['g_comp','geral','Comportamental','g2',null],['g_tatico','geral','Tático / Coletivo','g2',null],['g_jogo','geral','Jogo','g2',null],
   ['t_passe','tecnico','Passe','',5],['t_final','tecnico','Finalização','',3],['t_cruza','tecnico','Cruzamento','',3],['t_anal','tecnico','Fundamentos analítico','',5],['t_manual','tecnico','Manual do cabeceio','',3],['t_cab','tecnico','Cabeceio','',3],['t_enfr','tecnico','Enfrentamento','',4],['t_dom','tecnico','Domínio orientado','',4],['t_terceiro','tecnico','3º homem','',3],['t_tabela','tecnico','Tabela','',2],['t_monit','tecnico','Monitoramento','',2],['t_conducao','tecnico','Condução','',2],['t_espaco','tecnico','Ataque ao espaço','',3]
  ].map(([id,sec,nome,grupo,meta])=>({id,sec,nome,grupo,meta,ativo:true}));
@@ -15326,7 +15375,7 @@ function ctValidarBanco(o){
   const ids=new Set(),groups=new Set();
   for(const g of cfg.grupos){if(!g||typeof g.id!=='string'||!/^[-a-z0-9_]+$/i.test(g.id)||groups.has(g.id)||['__proto__','constructor','prototype'].includes(g.id)||!['fisico','geral'].includes(g.sec)||typeof g.nome!=='string'||!g.nome.trim())return false;groups.add(g.id);for(const k of g.sec==='fisico'?['meta']:['min','max'])if(!Number.isFinite(Number(g[k]))||Number(g[k])<0||Number(g[k])>100)return false;if(g.sec==='geral'&&Number(g.min)>Number(g.max))return false;}
   if(!Number.isFinite(Number(cfg.tolerancia))||Number(cfg.tolerancia)<0||Number(cfg.tolerancia)>100)return false;
-  for(const a of cfg.itens){if(!a||typeof a.id!=='string'||!/^[-a-z0-9_]+$/i.test(a.id)||ids.has(a.id)||['__proto__','constructor','prototype'].includes(a.id)||!['fisico','geral','tecnico'].includes(a.sec)||typeof a.nome!=='string'||!a.nome.trim()||typeof a.ativo!=='boolean')return false;ids.add(a.id);if(a.sec!=='tecnico'&&!cfg.grupos.some(g=>g.id===a.grupo&&g.sec===a.sec))return false;if(a.meta!==null&&(!Number.isInteger(a.meta)||a.meta<0||a.meta>99999))return false;}
+  for(const a of cfg.itens){if(!a||typeof a.id!=='string'||!/^[-a-z0-9_]+$/i.test(a.id)||ids.has(a.id)||['__proto__','constructor','prototype'].includes(a.id)||!['fisico','geral','tecnico'].includes(a.sec)||typeof a.nome!=='string'||!a.nome.trim()||typeof a.ativo!=='boolean')return false;ids.add(a.id);if(a.sec!=='tecnico'&&!(ctFisicoIndividual(a)&&a.grupo==='')&&!cfg.grupos.some(g=>g.id===a.grupo&&g.sec===a.sec))return false;if(a.meta!==null&&(!Number.isInteger(a.meta)||a.meta<0||a.meta>99999))return false;}
   for(const [date,d] of Object.entries(dias)){if(!ctDataValida(date)||!d||!d.valores||typeof d.valores!=='object'||Array.isArray(d.valores)||!d.pde||!Number.isInteger(d.pde.quantidade)||d.pde.quantidade<0||d.pde.quantidade>99999||typeof d.pde.conteudo!=='string'||d.pde.conteudo.length>1000)return false;for(const [id,n] of Object.entries(d.valores))if(!ids.has(id)||!Number.isInteger(n)||n<1||n>99999)return false;}
  }
  return true;
@@ -15342,7 +15391,7 @@ function ctInt(v){if(v===''||v===null||v===undefined)return null;const n=Number(
 function ctRenderCoord(){const u=ctUi.coord,c=u.cfg;
  const groups=c.grupos.map(g=>`<div class="ct-group-edit"><strong>${g.sec==='fisico'?'Físico':'Conteúdo geral'}</strong><label>Nome do grupo<input data-ct-group="${g.id}" data-field="nome" maxlength="100" value="${ctEsc(g.nome)}"></label>${g.sec==='fisico'?`<label>Orientado (%)<input type="number" min="0" max="100" step="0.1" data-ct-group="${g.id}" data-field="meta" value="${ctEsc(g.meta)}"></label>`:`<label>Mínimo (%)<input type="number" min="0" max="100" step="0.1" data-ct-group="${g.id}" data-field="min" value="${ctEsc(g.min)}"></label><label>Máximo (%)<input type="number" min="0" max="100" step="0.1" data-ct-group="${g.id}" data-field="max" value="${ctEsc(g.max)}"></label>`}</div>`).join('');
  const sections=[['fisico','Conteúdo físico'],['geral','Conteúdo geral'],['tecnico','Relatório técnico']].map(([sec,title])=>{
-  const rows=c.itens.filter(i=>i.sec===sec).map(a=>`<div class="ct-edit-row ${a.ativo?'':'inactive'}"><label>Atividade<input data-ct-item="${a.id}" data-field="nome" maxlength="100" value="${ctEsc(a.nome)}"></label>${sec!=='tecnico'?`<label>Grupo<select data-ct-item="${a.id}" data-field="grupo">${c.grupos.filter(g=>g.sec===sec).map(g=>`<option value="${g.id}" ${a.grupo===g.id?'selected':''}>${ctEsc(g.nome)}</option>`).join('')}</select></label>`:''}<label>Recomendado / mês<input type="number" min="0" max="99999" step="1" placeholder="Sem meta" data-ct-item="${a.id}" data-field="meta" value="${a.meta===null?'':ctEsc(a.meta)}"></label><label class="ct-check"><input type="checkbox" data-ct-item="${a.id}" data-field="ativo" ${a.ativo?'checked':''}> Ativa</label></div>`).join('');
+  const rows=c.itens.filter(i=>i.sec===sec).map(a=>`<div class="ct-edit-row ${a.ativo?'':'inactive'}"><label>Atividade<input data-ct-item="${a.id}" data-field="nome" maxlength="100" value="${ctEsc(a.nome)}"></label>${sec!=='tecnico'?(ctFisicoIndividual(a)?'<label>Grupo<select disabled aria-label="Grupo: sem grupo"><option>Sem grupo</option></select></label>':`<label>Grupo<select data-ct-item="${a.id}" data-field="grupo">${c.grupos.filter(g=>g.sec===sec).map(g=>`<option value="${g.id}" ${a.grupo===g.id?'selected':''}>${ctEsc(g.nome)}</option>`).join('')}</select></label>`):''}<label>Recomendado / mês<input type="number" min="0" max="99999" step="1" placeholder="Sem meta" data-ct-item="${a.id}" data-field="meta" value="${a.meta===null?'':ctEsc(a.meta)}"></label><label class="ct-check"><input type="checkbox" data-ct-item="${a.id}" data-field="ativo" ${a.ativo?'checked':''}> Ativa</label></div>`).join('');
   return `<section class="ct-section"><h3>${title}</h3><p class="ct-hint">${sec==='tecnico'?'A recomendação é uma quantidade mensal.':'A quantidade mensal é opcional; a distribuição do grupo é configurada acima.'} Desativar mantém os registros anteriores.</p>${rows}<button type="button" class="ct-secondary" data-ct="adicionar" data-sec="${sec}">+ Adicionar atividade</button></section>`;
  }).join('');
  const m=ctCriarModal('ct-coord-modal',`<div class="ct-card">${ctCabecalho('Coordenação','Configurações por categoria no Supabase; alterações aplicam-se aos relatórios de todos os meses.')}
@@ -15381,7 +15430,7 @@ function ctReportData(db,cat,mes){
  return {cfg,dias,totals,itens,total,groups:sec=>cfg.grupos.filter(g=>g.sec===sec).map(g=>({...g,feito:itens(sec).filter(i=>i.grupo===g.id).reduce((n,i)=>n+(totals[i.id]||0),0)}))};
 }
 function ctBar(feito,orientado,max){const w=n=>Math.max(0,Math.min(100,max?100*n/max:0));return `<div class="ct-graph-bars"><div style="width:${w(orientado)}%" class="ct-bar ref" title="Orientado: ${ctEsc(ctFmt(orientado))}"></div><div style="width:${w(feito)}%" class="ct-bar done" title="Feito: ${ctEsc(ctFmt(feito))}"></div></div>`;}
-function ctRenderPainel(db,cat,mes){const d=ctReportData(db,cat,mes),{cfg,totals}=d,tf=d.total('fisico'),tg=d.total('geral'),te=d.total('tecnico'),fis=d.groups('fisico'),ger=d.groups('geral'),tecnicos=d.itens('tecnico');
+function ctRenderPainel(db,cat,mes){const d=ctReportData(db,cat,mes),{cfg,totals}=d,fis=d.groups('fisico'),tf=fis.reduce((n,g)=>n+g.feito,0),tg=d.total('geral'),te=d.total('tecnico'),ger=d.groups('geral'),tecnicos=d.itens('tecnico');
  const refTec=tecnicos.reduce((n,i)=>n+(i.meta||0),0),feitoComMeta=tecnicos.filter(i=>i.meta!==null&&i.meta>0).reduce((n,i)=>n+(totals[i.id]||0),0),nPde=d.dias.reduce((n,[,r])=>n+r.pde.quantidade,0),pde=d.dias.filter(([,r])=>r.pde.quantidade>0),t=cfg.tolerancia;
  const fisRows=fis.map(g=>{const atual=ctPct(g.feito,tf),delta=atual-g.meta,st=ctStatus(delta,t,tf);return `<tr><td>${ctEsc(g.nome)}</td><td>${ctFmt(g.meta)}%</td><td>${tf?ctFmt(atual)+'%':'—'}</td><td>${tf?(delta>0?'+':'')+ctFmt(delta)+' p.p.':'—'}</td><td>${ctPill(st)}</td></tr>`}).join('');
  const genRows=ger.map(g=>{const atual=ctPct(g.feito,tg),st=!tg?'Sem lançamentos':atual>=g.min-t&&atual<=g.max+t?'Dentro da faixa':atual<g.min-t?'Abaixo':'Acima';return `<tr><td>${ctEsc(g.nome)}</td><td>${ctFmt(g.min)}% a ${ctFmt(g.max)}%</td><td>${tg?ctFmt(atual)+'%':'—'}</td><td>${ctPill(st)}</td></tr>`}).join('');
@@ -15396,8 +15445,8 @@ function ctRenderPainel(db,cat,mes){const d=ctReportData(db,cat,mes),{cfg,totals
  const daily=d.dias.map(([date,r])=>{const detail=cfg.itens.filter(i=>r.valores[i.id]).map(i=>`${ctEsc(i.nome)}: ${r.valores[i.id]}`).join(' · ');return `<tr><td>${ctDataBR(date)}</td><td>${detail||'—'}</td><td>${r.pde.quantidade||'—'}</td><td>${ctEsc(r.pde.conteudo)||'—'}</td></tr>`}).join('');
  const pdeRows=pde.map(([date,r])=>`<tr><td>${ctDataBR(date)}</td><td>${r.pde.quantidade}</td><td>${ctEsc(r.pde.conteudo)||'—'}</td></tr>`).join('');
  return `<div class="ct-report-doc"><div class="ct-report-title"><div><small>CFA PROSOL · RELATÓRIO DE TRABALHOS</small><h2>PAINEL ${ctEsc(ctLabel(cat).toUpperCase())}</h2><span>Período ${ctMesLabel(mes)} · Orientado × feito</span></div><strong>Supabase</strong></div>
-  <div class="ct-metrics"><article><span>Conteúdos físicos</span><strong>${tf}</strong><small>quantidades registradas</small></article><article><span>Técnica cumprida</span><strong>${refTec?ctFmt(ctPct(feitoComMeta,refTec))+'%':'—'}</strong><small>${feitoComMeta} de ${refTec} orientados</small></article><article><span>Conteúdo geral</span><strong>${tg}</strong><small>quantidades registradas</small></article><article><span>PDE</span><strong>${nPde}</strong><small>${pde.length} dia(s) com registro</small></article></div>
-  <h3>Conteúdo físico · Core · Mobilidade</h3><div class="ct-report-cols"><div><table><thead><tr><th>Grupo físico</th><th>Orientado</th><th>Feito</th><th>Diferença</th><th>Status</th></tr></thead><tbody>${fisRows}</tbody></table><p class="ct-report-note">Total: ${tf} · Tolerância: ±${ctFmt(t)} p.p.</p><table><thead><tr><th>Core e mobilidade</th><th>Orientado</th><th>Feito</th><th>% cumprido</th></tr></thead><tbody>${core}</tbody></table></div><div><div class="ct-graph"><h4>Físico: orientado × feito (%)</h4>${fisGraph}<div class="ct-legend"><span>■ Orientado</span><span>■ Feito</span></div></div><div class="ct-graph" style="margin-top:9px"><h4>Core e mobilidade: orientado × feito</h4>${coreGraph}<div class="ct-legend"><span>■ Orientado</span><span>■ Feito</span></div></div></div></div>
+  <div class="ct-metrics"><article><span>Físico nos grupos</span><strong>${tf}</strong><small>sem Core e Mobilidade</small></article><article><span>Técnica cumprida</span><strong>${refTec?ctFmt(ctPct(feitoComMeta,refTec))+'%':'—'}</strong><small>${feitoComMeta} de ${refTec} orientados</small></article><article><span>Conteúdo geral</span><strong>${tg}</strong><small>quantidades registradas</small></article><article><span>PDE</span><strong>${nPde}</strong><small>${pde.length} dia(s) com registro</small></article></div>
+  <h3>Conteúdo físico · Core · Mobilidade</h3><div class="ct-report-cols"><div><table><thead><tr><th>Grupo físico</th><th>Orientado</th><th>Feito</th><th>Diferença</th><th>Status</th></tr></thead><tbody>${fisRows}</tbody></table><p class="ct-report-note">Total dos grupos: ${tf} · Tolerância: ±${ctFmt(t)} p.p. Core e Mobilidade não entram nas porcentagens dos grupos.</p><table><thead><tr><th>Core e mobilidade</th><th>Orientado</th><th>Feito</th><th>% cumprido</th></tr></thead><tbody>${core}</tbody></table></div><div><div class="ct-graph"><h4>Físico: orientado × feito (%)</h4>${fisGraph}<div class="ct-legend"><span>■ Orientado</span><span>■ Feito</span></div></div><div class="ct-graph" style="margin-top:9px"><h4>Core e mobilidade: orientado × feito</h4>${coreGraph}<div class="ct-legend"><span>■ Orientado</span><span>■ Feito</span></div></div></div></div>
   <h3>Técnica individual</h3><div class="ct-report-cols"><div><table><thead><tr><th>Fundamento</th><th>Orientado</th><th>Feito</th><th>Dif.</th><th>Status</th></tr></thead><tbody>${tecRows}<tr class="ct-total"><td>TOTAL</td><td>${refTec}</td><td>${te}</td><td colspan="2">${refTec?ctFmt(ctPct(feitoComMeta,refTec))+'% cumprido':'Sem meta'}</td></tr></tbody></table><p class="ct-report-note">O percentual considera atividades com recomendação maior que zero; quantidades sem meta aparecem no total realizado.</p></div><div class="ct-graph"><h4>Técnica: orientado × feito</h4>${tecGraph}<div class="ct-legend"><span>■ Orientado</span><span>■ Feito</span></div></div></div>
   <section class="ct-keep-section"><h3>Conteúdo geral</h3><div class="ct-report-cols"><div><table><thead><tr><th>Categoria</th><th>Faixa orientada</th><th>Feito</th><th>Status</th></tr></thead><tbody>${genRows}</tbody></table><p class="ct-report-note">Total: ${tg} · Tolerância: ±${ctFmt(t)} p.p. nos limites da faixa.</p></div><div class="ct-graph"><h4>Conteúdo geral: faixa × feito (%)</h4>${genGraph}<div class="ct-legend"><span class="ct-key-min">■ Mínimo</span><span class="ct-key-max">■ Máximo</span><span>■ Feito</span></div></div></div></section>
   <h3>PDE — data, quantidade e conteúdo</h3><div class="ct-report-cols"><table><thead><tr><th>Data</th><th>Quantidade</th><th>Conteúdo realizado</th></tr></thead><tbody>${pdeRows||'<tr><td colspan="3">Sem registros de PDE neste mês.</td></tr>'}</tbody></table><div class="ct-graph ct-summary"><b>Resumo do PDE</b><p>Quantidade total: <strong>${nPde}</strong></p><p>Dias com PDE: <strong>${pde.length}</strong></p><p>Último registro: <strong>${pde.length?ctDataBR(pde[pde.length-1][0]):'—'}</strong></p><p>Conteúdos realizados: <strong>${conteudosPde||'—'}</strong></p></div></div>
@@ -15436,7 +15485,7 @@ function ctValidarDia(cat,cfg,data,reg){const db=ctInicial();db.configs[cat]=cfg
 async function ctBuscarConfig(cat){
  if(!CT_CATS.includes(cat))throw Error('Categoria inválida.');let r;
  try{r=await _supabase.from(CT_TABELA_CONFIG).select('dados,revisao').eq('categoria',cat).maybeSingle();}catch(e){throw ctFalhaNuvem();}if(r.error)throw ctFalhaNuvem();
- if(!r.data)return {cfg:ctConfigPadrao(),rev:null};const cfg=r.data.dados,rev=Number(r.data.revisao);if(!Number.isSafeInteger(rev)||rev<1)throw Error('Revisão inválida no Supabase.');ctValidarConfig(cat,cfg);return {cfg:ctClone(cfg),rev};
+ if(!r.data)return {cfg:ctConfigPadrao(),rev:null};const cfg=ctAjustarIndividuais(ctClone(r.data.dados)),rev=Number(r.data.revisao);if(!Number.isSafeInteger(rev)||rev<1)throw Error('Revisão inválida no Supabase.');ctValidarConfig(cat,cfg);return {cfg:ctClone(cfg),rev};
 }
 async function ctBuscarDia(cat,data,cfg){let r;try{r=await _supabase.from(CT_TABELA_DIAS).select('dados,revisao').eq('categoria',cat).eq('data',data).maybeSingle();}catch(e){throw ctFalhaNuvem();}if(r.error)throw ctFalhaNuvem();if(!r.data)return {record:null,rev:null};
  const rev=Number(r.data.revisao);if(!Number.isSafeInteger(rev)||rev<1)throw Error('Revisão inválida no Supabase.');ctValidarDia(cat,cfg,data,r.data.dados);return {record:ctClone(r.data.dados),rev};
