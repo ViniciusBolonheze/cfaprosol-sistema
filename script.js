@@ -1,3 +1,391 @@
+/* Interface 2027; códigos de armazenamento preservam os CHECKs existentes. */
+function cal2027Chave(cat){return ({sub12:'sub12',sub13:'sub13',sub15:'sub16'})[cat]||'';}
+function cal2027Cat(cod){return ({sub12:'sub12',sub13:'sub13',sub16:'sub15'})[cod]||'';}
+function cal2027Data(iso){return /^2027-\d{2}-\d{2}$/.test(String(iso))&&ctDataValida(iso);}
+function cal2027HorariosHTML(cat){const t=spConfiguracaoPadrao2027(cat);return t?`<small>PSR ${t.psr[0]}–${t.psr[1]} · PSE ${t.pse[0]}–${t.pse[1]}</small>`:'';}
+async function calTreinoToggle(cat,tipo,on){
+ if(!calTreinoState.ready||calTreinoState.carregando||calTreinoState.salvando||!cal2027Chave(cat)||!['psr','pse'].includes(tipo))return;
+ const iso=calTreinoState.sel;if(!cal2027Data(iso))return;
+ const ano=calTreinoState.ano,mes=calTreinoState.mes,antigo=calTreinoExcecao(iso,cat);
+ const valores={data:iso,categoria:cal2027Chave(cat),psr_liberado:calTreinoTem(iso,cat,'psr'),pse_liberado:calTreinoTem(iso,cat,'pse')};valores[tipo+'_liberado']=!!on;
+ calTreinoState.salvando=true;calTreinoState.error='';renderCalendarioTreino();
+ try{
+  let q;
+  if(antigo)q=_supabase.from('dias_treino_excecao').update(valores).eq('data',iso).eq('categoria',cal2027Chave(cat)).eq('psr_liberado',antigo.psr_liberado).eq('pse_liberado',antigo.pse_liberado).select('data,categoria,psr_liberado,pse_liberado').maybeSingle();
+  else q=_supabase.from('dias_treino_excecao').insert(valores).select('data,categoria,psr_liberado,pse_liberado').single();
+  const {data,error}=await q;if(error||!data)throw error||Error('Alteração concorrente.');
+  if(calTreinoState.ano===ano&&calTreinoState.mes===mes){const rest=calTreinoState.lista.filter(r=>!(String(r.data).slice(0,10)===iso&&r.categoria===cat));rest.push({...data,categoria:cat});calTreinoState.lista=rest;}
+ }catch(e){console.warn(e);calTreinoState.error='Não foi possível salvar ou o calendário mudou em outro dispositivo. Atualize e tente novamente.';}
+ finally{calTreinoState.salvando=false;renderCalendarioTreino();}
+}
+
+// Proteção otimista da configuração por data/categoria; também detecta importação de convocados.
+function cal2027CondicionarVersao(query,config){
+ const v=config?.atualizado_em;return v==null?query.is('atualizado_em',null):query.eq('atualizado_em',v);
+}
+function cal2027ListaAssinatura(lista){
+ return JSON.stringify((lista||[]).map(x=>[String(x.nome_completo||x.nomeCompleto||'').trim(),String(x.nascimento||'').trim()]).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b))));
+}
+
+/* Confirmação de salvamento da Avaliação Diária: somente leituras após as gravações. */
+let spAvdPendente=null;
+window.addEventListener('beforeunload',function(e){
+ if(spAvdPendente||spAvdBusy){e.preventDefault();e.returnValue='';}
+});
+function spAvdPodeSairPendente(){
+ if(!spAvdPendente)return true;
+ if(!confirm('O salvamento ainda não foi confirmado. Sair desta avaliação descarta os valores que estão somente na tela. O banco pode ter recebido parte deles. Deseja sair mesmo assim?'))return false;
+ spAvdPendente=null;spAvdSnapshotAtual=null;return true;
+}
+function spAvdTempoLimiteLeitura(promessa){
+ let timer;
+ const limite=new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('Tempo de conferência esgotado.')),15000);});
+ return Promise.race([promessa,limite]).finally(()=>clearTimeout(timer));
+}
+async function spAvdVerificarPendente(p){
+ if(!p||avdState.cat!==p.cat||avdState.data!==p.data||avdState.referencia!==p.referencia)throw Error('A data ou categoria mudou.');
+ const [dia,notas]=await spAvdTempoLimiteLeitura(Promise.all([
+  _supabase.from('avaliacao_diaria_dias').select('anotacao,jogo,atualizado').eq('data',p.data).eq('categoria',p.cat).maybeSingle(),
+  aeAvdLerTabela('avaliacao_diaria_notas',p.data,p.data)
+ ]));
+ if(dia.error)throw dia.error;
+ if(!dia.data||typeof dia.data.anotacao!=='string'||dia.data.anotacao!==p.anotacao||dia.data.jogo!==p.jogo)throw Error('Os dados do dia não coincidem.');
+ const registros=new Map();
+ for(const row of notas||[]){
+  if(String(row.data||'').slice(0,10)!==p.data||String(row.categoria||'')!==p.cat)continue;
+  const key=String(row.atleta_key||'');if(registros.has(key))throw Error('Notas duplicadas na leitura.');registros.set(key,row);
+ }
+ for(const esperado of p.payload){
+  const salvo=registros.get(String(esperado.atleta_key));
+  if(!salvo||! /^(0|1|2|3|4|5|7|8|9)$/.test(String(salvo.nota??'').trim())||Number(salvo.nota)!==Number(esperado.nota)||salvo.anular_pse!==esperado.anular_pse)throw Error('Uma ou mais notas não coincidem.');
+ }
+ // A reabertura usa uma seleção entre categorias; também confirma o que ela exibirá.
+ const visiveis=new Map(aeAvdNotasParaCategoria(notas,p.cat).map(r=>[String(r.atleta_key),r]));
+ for(const esperado of p.payload){
+  const visivel=visiveis.get(String(esperado.atleta_key));
+  if(!visivel||!/^(0|1|2|3|4|5|7|8|9)$/.test(String(visivel.nota??'').trim())||Number(visivel.nota)!==Number(esperado.nota)||visivel.anular_pse!==esperado.anular_pse)throw Error('Os dados exibidos ao reabrir não coincidem.');
+ }
+ const agora=avdAtletas().map(a=>avdChaveId(a.id)).filter(k=>k&&k!=='||').sort();
+ const original=p.payload.map(a=>String(a.atleta_key)).sort();
+ if(JSON.stringify(agora)!==JSON.stringify(original))throw Error('A lista de atletas mudou durante o salvamento.');
+ if(avdState.cat!==p.cat||avdState.data!==p.data||avdState.referencia!==p.referencia)throw Error('A data ou categoria mudou.');
+ return {dia:dia.data,notas};
+}
+async function spAvdConfirmarPendente(){
+ const p=spAvdPendente;if(!p)return false;
+ try{
+  const dados=await spAvdVerificarPendente(p);
+  if(spAvdPendente!==p)return false;
+  for(const item of p.payload){avdState.notas[item.atleta_key]=item.nota;avdState.anularPse[item.atleta_key]=item.anular_pse;}
+  avdState.anotacao=p.anotacao;avdState.jogo=p.jogo;
+  spAvdSnapshotAtual={cat:p.cat,data:p.data,assinatura:spAvdAssinatura(dados.dia,dados.notas,p.cat,p.data)};
+  spAvdPendente=null;
+  let listaAtualizada=false;
+  try{listaAtualizada=await spAvdTempoLimiteLeitura(avdListarDias());}catch(e){spAvdListSeq++;console.warn('Lista de dias não atualizada.',e);}
+  alert(listaAtualizada?'Avaliação salva e conferida.':'Avaliação salva e conferida. Não foi possível atualizar a lista de dias salvos; ela pode estar incompleta.');return true;
+ }catch(e){console.warn('Avaliação: salvamento não confirmado.',e);return false;}
+}
+async function spAvdConferirNovamente(){
+ if(spAvdBusy||!spAvdPendente)return;
+ spAvdBusy=true;avdRender();
+ try{
+  if(!await spAvdConfirmarPendente())alert('Ainda não foi possível confirmar todos os dados. O banco pode ter recebido apenas parte deles. Os valores editados permanecem na tela.');
+ }finally{spAvdBusy=false;avdRender();}
+}
+async function spAvdReabrirSalvo(){
+ if(spAvdBusy||!spAvdPendente)return;
+ if(!confirm('Reabrir os dados que estão no banco? Os valores ainda não confirmados que aparecem na tela serão substituídos.'))return;
+ const p=spAvdPendente,rascunho={notas:{...avdState.notas},anularPse:{...avdState.anularPse},anotacao:avdState.anotacao,jogo:avdState.jogo,respostasDia:avdState.respostasDia};
+ spAvdBusy=true;avdRender();
+ try{
+  await avdCarregarDia();
+  if(!avdState.erroCarregamento&&spAvdSnapshotAtual&&spAvdPendente===p){spAvdPendente=null;}
+  else{
+   Object.assign(avdState,rascunho);avdState.erroCarregamento=false;spAvdSnapshotAtual=null;
+   alert('Não foi possível reabrir os dados. Os valores que você editou continuam na tela.');
+  }
+ }catch(e){Object.assign(avdState,rascunho);avdState.erroCarregamento=false;spAvdSnapshotAtual=null;console.warn(e);alert('Não foi possível reabrir os dados. Os valores que você editou continuam na tela.');}
+ finally{spAvdBusy=false;avdRender();}
+}
+
+/* Proteção da troca de temporada e dos carregamentos da Avaliação Diária. */
+let spAvdLoadSeq=0,spAvdListSeq=0,spAvdBusy=false;
+function spAvdDataValida(data,ref){return /^\d{4}-\d{2}-\d{2}$/.test(String(data))&&String(data).slice(0,4)===String(ref)&&ctDataValida(data);}
+function spAvdMudarReferencia(ref){
+ if(spAvdBusy||!['2026','2027'].includes(ref))return;
+ if(!spAvdPodeSairPendente()){avdRender();return;}
+ spAvdLoadSeq++;spAvdListSeq++;avdRelRequest++;spAvdSnapshotAtual=null;
+ avdState.referencia=ref;avdState.data=spDataInicialReferencia(ref);avdState.cat='';avdState.notas={};avdState.anularPse={};avdState.dias=[];avdState.respostasDia=[];avdState.anotacao='';avdState.jogo=false;avdState.carregando=false;avdState.erroCarregamento=false;avdRender();
+}
+async function avdListarDias(){
+ const cat=avdState.cat,ref=avdState.referencia||'2027',req=++spAvdListSeq;
+ if(!cat){avdState.dias=[];return;}
+ try{
+  const {data,error}=await _supabase.from('avaliacao_diaria_dias').select('data').eq('categoria',cat).gte('data',ref+'-01-01').lte('data',ref+'-12-31').order('data',{ascending:false}).limit(366);
+  if(error)throw error;if(req!==spAvdListSeq||cat!==avdState.cat||ref!==avdState.referencia)return;
+  avdState.dias=(data||[]).map(r=>String(r.data).slice(0,10)).filter(d=>spAvdDataValida(d,ref));return true;
+ }catch(e){if(req===spAvdListSeq){avdState.dias=[];console.warn(e);}return false;}
+}
+async function avdCarregarDia(){
+ const req=++spAvdLoadSeq,cat=avdState.cat,data=avdState.data,ref=avdState.referencia||'2027';spAvdSnapshotAtual=null;
+ if(!cat){avdState.carregando=false;avdRender();return;}
+ if(!spAvdDataValida(data,ref)){avdState.erroCarregamento=true;avdState.carregando=false;avdRender();return;}
+ avdState.carregando=true;avdState.erroCarregamento=false;avdState.respostasDia=[];avdRender();
+ const notas={},anularPse={};avdAtletas().forEach(a=>{const k=avdChaveId(a.id);notas[k]=3;anularPse[k]=false;});
+ try{
+  const [dia,linhas,resp]=await Promise.all([
+   _supabase.from('avaliacao_diaria_dias').select('anotacao,jogo,atualizado').eq('data',data).eq('categoria',cat).maybeSingle(),
+   aeAvdLerTabela('avaliacao_diaria_notas',data,data),
+   _supabase.from('portal_respostas_diarias').select('nome_completo,nascimento,psr,pse').eq('data',data)
+  ]);
+  if(dia.error||resp.error)throw (dia.error||resp.error);
+  if(req!==spAvdLoadSeq||cat!==avdState.cat||data!==avdState.data||ref!==avdState.referencia)return;
+  for(const r of aeAvdNotasParaCategoria(linhas,cat)){if(r.atleta_key!=null){notas[r.atleta_key]=Number(r.nota);anularPse[r.atleta_key]=r.anular_pse===true||r.anular_pse==='true';}}
+  spAvdSnapshotAtual={cat,data,assinatura:spAvdAssinatura(dia.data,linhas,cat,data)};
+  avdState.anotacao=dia.data?.anotacao??'';avdState.jogo=!!dia.data?.jogo;avdState.respostasDia=resp.data||[];avdState.notas=notas;avdState.anularPse=anularPse;
+ }catch(e){if(req!==spAvdLoadSeq)return;console.warn(e);avdState.erroCarregamento=true;alert('Não foi possível carregar a avaliação. Atualize antes de salvar para não sobrescrever dados.');}
+ finally{if(req===spAvdLoadSeq){avdState.carregando=false;avdRender();}}
+}
+// Verificação preventiva: a API antiga não oferece transação/revisão única para o dia inteiro.
+let spAvdSnapshotAtual=null;
+function spAvdAssinatura(dia,linhas,cat,data){
+ const d=dia?{anotacao:dia.anotacao??'',jogo:dia.jogo===true,atualizado:dia.atualizado??null}:null;
+ const n=(linhas||[]).filter(r=>String(r.data).slice(0,10)===String(data)).map(r=>({categoria:String(r.categoria||''),atleta_key:String(r.atleta_key||''),nota:r.nota??null,anular_pse:r.anular_pse??null,atualizado:r.atualizado??null})).sort((a,b)=>a.categoria.localeCompare(b.categoria)||a.atleta_key.localeCompare(b.atleta_key));
+ return JSON.stringify({d,n});
+}
+async function spAvdConferirVersao(){
+ const cat=avdState.cat,data=avdState.data,snap=spAvdSnapshotAtual;
+ if(!snap||snap.cat!==cat||snap.data!==data)throw new Error('Carregue novamente o dia antes de salvar.');
+ const [dia,notas]=await Promise.all([_supabase.from('avaliacao_diaria_dias').select('anotacao,jogo,atualizado').eq('data',data).eq('categoria',cat).maybeSingle(),aeAvdLerTabela('avaliacao_diaria_notas',data,data)]);
+ if(dia.error)throw dia.error;
+ if(cat!==avdState.cat||data!==avdState.data||spAvdAssinatura(dia.data,notas,cat,data)!==snap.assinatura)throw new Error('Outra pessoa alterou este dia. Recarregue para conferir antes de continuar.');
+}
+
+/* Categorias selecionadas são apenas apresentação; a view conserva o histórico completo. */
+function spCategoriasReferencia(ref){return String(ref)==='2026'?spCategorias2026():sp2027CategoriasComExtras();}
+function spRosterReferencia(cat,modulo,ref){
+ if(!AE.estado.ready||!spCategoriasReferencia(ref)[cat])return [];
+ const mapa=new Map();
+ for(const a of trabalhoTodosAtletas())if(spCategoriaPorReferencia(AE.ano(a.id,modulo),ref)===cat)mapa.set(AE.key(a.id),a);
+ return [...mapa.values()];
+}
+function spExtrasReferencia(cat,modulo,ref){return spRosterReferencia(cat,modulo,ref).filter(a=>AE.vinculo(a.id)?.[modulo]===true);}
+function spDataInicialReferencia(ref){const hoje=trabalhoDataLocalISO(new Date());return hoje.startsWith(ref+'-')?hoje:ref==='2027'?'2027-01-18':'2026-01-02';}
+function rppAlterarReferencia(ref){
+ if(!['2026','2027'].includes(ref))return;
+ rppLoadRequest++;relatorioPsrPseState.referencia=ref;relatorioPsrPseState.data=rppAjustarFimSemanaParaSexta(spDataInicialReferencia(ref));
+ relatorioPsrPseState.categorias=rppDefaultCategorias();relatorioPsrPseState.respostas=[];relatorioPsrPseState.respIdx=new Map();relatorioPsrPseState.avdPseAnulacoes=new Map();carregarRespostasRelatorioPsrPse();
+}
+function mcAlterarReferencia(ref){
+ if(!['2026','2027'].includes(ref))return;
+ monitorCargaState.referencia=ref;monitorCargaState.categoria='todas';monitorCargaState.ano='todos';monitorCargaState.data='';
+ const dados=(monitorCargaState.lista||[]).filter(r=>String(r.data||'').slice(0,4)===ref);
+ if(dados.length)monitorCargaState.data=String(dados[0].data).slice(0,10);
+ renderMonitoramentoCargaModal();
+}
+
+/* Documentos 2027: mantém tabela atual, protege chaves legadas e usa o ano de participação por módulo. */
+function spDocsCategorias2027(){return sp2027CategoriasComExtras();}
+function spDocsChaveBanco(cat){return ({sub12:'sub12',sub13:'sub13',sub15:'sub16'})[cat]||'';}
+function spDocsAtletasCat(cat,modulo){
+ if(!AE.estado.ready||!spDocsCategorias2027()[cat])return [];
+ const mapa=new Map();
+ for(const a of trabalhoTodosAtletas())if(spCategoriaAno2027(AE.ano(a.id,modulo))===cat)mapa.set(AE.key(a.id),a);
+ return [...mapa.values()];
+}
+function spDocsExtrasCat(cat,modulo){return spDocsAtletasCat(cat,modulo).filter(a=>AE.vinculo(a.id)?.[modulo]===true);}
+function spDocsProprio2027(reg,cat){
+ if(!reg||reg.categoria_id!==spDocsChaveBanco(cat)||!Array.isArray(reg.anos_padrao))return false;
+ const anos=reg.anos_padrao.map(String),label=String(reg.categoria_label||'').toLowerCase().replace(/\s+/g,' ').trim();
+ const esperado=spDocsCategorias2027()[cat];if(!esperado||label!==esperado.label.toLowerCase())return false;
+ if(!anos.length||!anos.every(a=>spCategoriaAno2027(a)===cat))return false;
+ const minimos={sub15:['2012','2013'],sub13:['2014'],sub12:['2015','2016','2017']}[cat]||[];
+ return minimos.every(a=>anos.includes(a));
+}
+async function spDocsConferirAntes(tabela,cat){
+ const chave=spDocsChaveBanco(cat);if(!chave)throw Error('Categoria inválida.');
+ const {data,error}=await _supabase.from(tabela).select('categoria_id,categoria_label,anos_padrao,atualizado_em,storage_path').eq('categoria_id',chave).maybeSingle();
+ if(error)throw error;
+ if(data&&!spDocsProprio2027(data,cat))throw Error('Existe um documento anterior nesta chave. Ele foi preservado; não é possível substituí-lo automaticamente.');
+ if(data&&!data.atualizado_em)throw Error('Não foi possível verificar a versão do documento existente. Ele foi preservado.');
+ return data||null;
+}
+async function spDocsGravarSeguro(tabela,payload,existente){
+ let resp;
+ if(existente)resp=await _supabase.from(tabela).update(payload).eq('categoria_id',payload.categoria_id).eq('atualizado_em',existente.atualizado_em).select('categoria_id').maybeSingle();
+ else resp=await _supabase.from(tabela).insert(payload).select('categoria_id').single();
+ if(resp.error||!resp.data)throw Error('O documento mudou em outro dispositivo ou não pôde ser salvo. Atualize e tente novamente.');
+}
+async function spDocsExcluirSeguro(tabela,reg,cat){
+ if(!spDocsProprio2027(reg,cat)||!reg.atualizado_em)throw Error('Documento não identificado ou sem versão; nenhuma exclusão foi feita.');
+ const {data,error}=await _supabase.from(tabela).delete().eq('categoria_id',spDocsChaveBanco(cat)).eq('atualizado_em',reg.atualizado_em).select('categoria_id').maybeSingle();
+ if(error||!data)throw Error('O documento mudou em outro dispositivo ou não pôde ser excluído.');
+}
+
+/* Categorias visíveis 2027; tabelas legadas aceitam apenas os códigos anteriores. */
+function ct2027Chave(cat){return ({sub12:'sub12',sub13:'sub13',sub15:'sub16'})[cat]||'';}
+function ct2027Data(data){return /^2027-\d{2}-\d{2}$/.test(String(data))&&ctDataValida(data);}
+function ct2027ExigirData(data){if(!ct2027Data(data))throw Error('Selecione uma data de 2027. Nenhum lançamento anterior foi alterado.');}
+
+/* Apoio da Ficha Completa: não altera cadastro, jogos, avaliações ou respostas. */
+function fichaCompletaSelecionarReferencia(ano){
+ if(!['2026','2027'].includes(String(ano)))return;
+ fichaCompletaState.referencia=String(ano);fichaCompletaState.ano='';fichaCompletaState.atletaIndex=null;
+ const agregado=fichaCompletaConsolidarAVD(fichaCompletaState.avdRows||[],fichaCompletaTodosAtletas());
+ fichaCompletaState.faltasPorAtleta=agregado.faltas;fichaCompletaState.faltasTemporadaPorAtleta=agregado.faltasTemporada;
+ fichaCompletaRenderizarModal();
+}
+function fichaCompletaCategoriaModulo(atleta,modulo,temporada){
+ if(!AE.estado.ready)return '';
+ const id=atleta?.id||atleta||{};
+ return spCategoriaPorReferencia(AE.ano(id,modulo),temporada)||'';
+}
+function fichaCompletaRosterCategoria(cat,modulo,temporada){
+ if(!cat||!AE.estado.ready)return [];
+ const mapa=new Map();
+ for(const a of trabalhoTodosAtletas())if(fichaCompletaCategoriaModulo(a,modulo,temporada)===cat)mapa.set(AE.key(a.id),a);
+ return [...mapa.values()];
+}
+function fichaCompletaCategoriasReferencia(temporada){return String(temporada)==='2026'?spCategorias2026():sp2027CategoriasComExtras();}
+// Na aba Atletas a referência é própria da ficha, sem depender da última escolha na Gestão.
+function spFichaSelecionarReferencia(ref){
+ if(!['2026','2027'].includes(String(ref))||spFichaEstado.modo!=='completa')return;
+ if(spFichaEstado.referencia===String(ref))return;
+ spFichaCapturarRascunho();spFichaEstado.referencia=String(ref);spFichaEstado.htmlCompleta='';spFichaEstado.request++;spFichaEstado.frame=null;spFichaAtualizarAbas();spFichaCarregarCompleta();
+}
+function spFichaAtualizarReferencia(){
+ const head=document.querySelector('#fichaModal .sp-ficha-header');if(!head)return;
+ let label=document.getElementById('sp-ficha-referencia-wrap');
+ if(!label){label=document.createElement('label');label.id='sp-ficha-referencia-wrap';label.style.cssText='display:flex;gap:8px;align-items:center;justify-content:center;flex-wrap:wrap;margin:7px 0;font-size:14px';label.append('Ano de referência: ');const select=document.createElement('select');select.id='sp-ficha-referencia';select.setAttribute('aria-label','Ano de referência da ficha completa');for(const ano of ['2027','2026']){const o=document.createElement('option');o.value=ano;o.textContent=ano;select.append(o)}select.addEventListener('change',()=>spFichaSelecionarReferencia(select.value));label.append(select);head.append(label)}
+ label.hidden=spFichaEstado.modo!=='completa';label.style.display=label.hidden?'none':'flex';label.querySelector('select').value=spFichaEstado.referencia||'2027';
+}
+
+/* Grupos 2027: fichas 2027 isoladas; média de 2026 consultada sem acessar fichas antigas. */
+let spGruposCargaSeq=0;
+let spGrupoCarregadoCategoria='';
+let spGrupoVersao=null,spGrupoExiste=false,spGrupoSalvando=false;
+function spGruposChave2027(cat){return ['sub15','sub13','sub12'].includes(cat)?'2027::'+cat:'';}
+function spGruposAtualizarMediaOpcoes(){
+ const ficha=document.getElementById('grupo-categoria-select');
+ const ref=document.getElementById('grupo-referencia-select');
+ const media=document.getElementById('grupo-media-categoria-select');
+ if(!ficha||!ref||!media)return;
+ const cats=ref.value==='2026'?spCategorias2026():sp2027CategoriasComExtras();
+ const assinatura=ref.value+JSON.stringify(cats);
+ if(media.dataset.assinatura!==assinatura){
+  const anterior=media.value;
+  media.replaceChildren();const vazio=document.createElement('option');vazio.value='';vazio.textContent='Selecione...';media.append(vazio);
+  for(const [id,c] of Object.entries(cats)){const op=document.createElement('option');op.value=id;op.textContent=c.label+' ('+c.anos.join(', ')+')';media.append(op)}
+  if(cats[anterior])media.value=anterior;
+  media.dataset.assinatura=assinatura;
+ }
+}
+function spGruposInicializar2027(){
+ const ficha=document.getElementById('grupo-categoria-select');if(!ficha)return;
+ if(!ficha.dataset.sp2027){
+  ficha.replaceChildren();
+  const vazio=document.createElement('option');vazio.value='';vazio.textContent='Selecione...';ficha.append(vazio);
+  for(const [id,cat] of Object.entries(sp2027CategoriasComExtras())){const op=document.createElement('option');op.value=id;op.textContent=cat.label+' ('+cat.anos.join(', ')+')';ficha.append(op)}
+  ficha.dataset.sp2027='1';
+  const rotulo=ficha.parentElement?.querySelector('label');if(rotulo)rotulo.textContent='Categoria da ficha — 2027:';
+  const wrap=document.createElement('div');wrap.className='select-group';
+  const labelRef=document.createElement('label');labelRef.textContent='Ano de referência das médias:';
+  const ref=document.createElement('select');ref.id='grupo-referencia-select';ref.setAttribute('aria-label','Ano de referência das médias');
+  for(const ano of ['2027','2026']){const op=document.createElement('option');op.value=ano;op.textContent=ano;ref.append(op)}
+  const labelMedia=document.createElement('label');labelMedia.textContent='Categoria para as médias:';
+  const media=document.createElement('select');media.id='grupo-media-categoria-select';media.setAttribute('aria-label','Categoria para as médias');
+  wrap.append(labelRef,ref,labelMedia,media);ficha.parentElement.parentElement.append(wrap);
+  ref.addEventListener('change',()=>{media.dataset.assinatura='';spGruposAtualizarMediaOpcoes();media.value=ref.value==='2027'?ficha.value:'';calcularMediaCategoria()});
+  media.addEventListener('change',calcularMediaCategoria);
+  ficha.addEventListener('change',()=>{if(ref.value==='2027'){spGruposAtualizarMediaOpcoes();media.value=ficha.value;calcularMediaCategoria()}});
+ }
+ spGruposAtualizarMediaOpcoes();
+}
+
+function sp2027AnosExtras(){return typeof AE!=='undefined'&&AE.estado.ready?(AE.estado.rows||[]).map(r=>({Ano:String(r.ano_destino||'')})):[];}
+function sp2027CategoriasComExtras(){return spCategorias2027([...(excelData||[]),...sp2027AnosExtras()]);}
+function sp2027AtualizarFiltroTestes(){
+ const cat=document.getElementById('ae-pf-cat'),ano=document.getElementById('pf-year-select');
+ if(cat&&!cat.dataset.sp2027){const anterior=cat.value;cat.replaceChildren();for(const [id,text] of [['','Anos / todos'],['sub15','Sub 15'],['sub13','Sub 13'],['sub12','Sub 12']]){const o=document.createElement('option');o.value=id;o.textContent=text;cat.append(o)}if([...cat.options].some(o=>o.value===anterior))cat.value=anterior;cat.dataset.sp2027='1';}
+ if(ano){const anos=spAnosCadastrados2027([...(excelData||[]),...sp2027AnosExtras()]),sig=JSON.stringify(anos);if(ano.dataset.spAnos!==sig){const anterior=ano.value;ano.replaceChildren();const o=document.createElement('option');o.value='todos';o.textContent='Todos os Anos';ano.append(o);for(const a of anos){const op=document.createElement('option');op.value=a;op.textContent=a;ano.append(op)}if([...ano.options].some(op=>op.value===anterior))ano.value=anterior;ano.dataset.spAnos=sig;}}
+}
+
+/* Sistema Principal — integração das regras 2027. */
+/* Regras de temporadas do Sistema Principal. */
+function spAnosCadastrados2027(rows){
+ const years=new Set();
+ for(const row of Array.isArray(rows)?rows:[]){
+  if(!row||typeof row!=='object')continue;
+  const k=Object.keys(row).find(x=>String(x).trim().toLowerCase()==='ano');
+  const raw=k==null?'':String(row[k]??'').trim();
+  if(/^\d{4}$/.test(raw))years.add(raw);
+ }
+ return [...years].sort((a,b)=>Number(a)-Number(b));
+}
+function spCategoriaAno2027(year){
+ const s=String(year??'').trim();if(!/^\d{4}$/.test(s))return null;
+ const n=Number(s);if(n===2012||n===2013)return 'sub15';if(n===2014)return 'sub13';if(n>=2015)return 'sub12';return null;
+}
+function spCategorias2027(rows){
+ const maisNovos=spAnosCadastrados2027(rows).filter(y=>Number(y)>2017);
+ return {sub15:{label:'Sub 15',anos:['2012','2013']},sub13:{label:'Sub 13',anos:['2014']},sub12:{label:'Sub 12',anos:['2015','2016','2017',...maisNovos]}};
+}
+function spCategorias2026(){return {sub11:{label:'Sub 11',anos:['2015','2016','2017','2018']},sub12:{label:'Sub 12',anos:['2014']},sub13:{label:'Sub 13',anos:['2013']},sub16:{label:'Sub 16',anos:['2009','2010','2011','2012']}};}
+function spTreinadores2027(){return [
+ {nome:'Christian Rondina',categoria:'sub12'},
+ {nome:'Eric Bergmann',categoria:'sub13'},
+ {nome:'Roberto Fonseca Jr.',categoria:'sub15'}
+];}
+function spConfiguracaoPadrao2027(cat){
+ const tempos={sub15:{psr:['06:00','14:00'],pse:['14:01','23:00']},sub13:{psr:['06:00','15:00'],pse:['15:01','23:00']},sub12:{psr:['06:00','16:00'],pse:['16:01','23:00']}};
+ const v=tempos[cat];return v?{psr:[...v.psr],pse:[...v.pse],primeiroTreino:'2027-01-18',diasSemana:[1,2,3,4,5]}:null;
+}
+function spDataTreinoPadrao2027(iso,cat){
+ if(!/^\d{4}-\d{2}-\d{2}$/.test(String(iso||''))||!spConfiguracaoPadrao2027(cat)||iso<'2027-01-18')return false;
+ const [y,m,d]=iso.split('-').map(Number),v=new Date(Date.UTC(y,m-1,d));
+ return v.getUTCFullYear()===y&&v.getUTCMonth()===m-1&&v.getUTCDate()===d&&v.getUTCDay()>=1&&v.getUTCDay()<=5;
+}
+function spCategoria2026(ano){
+ const v=String(ano??'').trim();
+ for(const [id,cat] of Object.entries(spCategorias2026()))if(cat.anos.includes(v))return id;
+ return null;
+}
+// Apenas identificação da configuração legada. A integração ainda não foi executada.
+function spConfigExistente2027(cat){return {sub12:'sub12',sub13:'sub13',sub15:'sub16'}[cat]||null;}
+function spCategoriaPorReferencia(anoNascimento,referencia){
+ if(String(referencia)==='2026')return spCategoria2026(anoNascimento);
+ if(String(referencia)==='2027')return spCategoriaAno2027(anoNascimento);
+ return null;
+}
+
+/* Protótipo isolado dos filtros por ano; ainda não instalado no Sistema Principal. */
+function sp2027AtualizarCaixasAnos(container,rows,classe,onChange){
+ if(!container)return;
+ const anos=spAnosCadastrados2027(rows);
+ const selecionados=new Set([...container.querySelectorAll('input[type=checkbox]:checked')].map(x=>String(x.value)));
+ const signature=JSON.stringify(anos);
+ if(container.dataset.spAnos===signature)return;
+ container.replaceChildren();
+ for(const ano of anos){
+  const label=document.createElement('label');
+  const input=document.createElement('input');
+  input.type='checkbox';input.className=classe;input.value=ano;input.checked=selecionados.has(ano);
+  if(typeof onChange==='function')input.addEventListener('change',onChange);
+  label.append(input,document.createTextNode(' '+ano));container.append(label);
+ }
+ container.dataset.spAnos=signature;
+}
+// Seleção de categoria separada da seleção manual de anos; evita que uma categoria vazia mostre todos os atletas.
+function sp2027FiltrarAtletas(rows,anosSelecionados,categoria,referencia){
+ const selecionados=new Set((anosSelecionados||[]).map(String));
+ return (Array.isArray(rows)?rows:[]).filter(row=>{
+  const key=Object.keys(row||{}).find(k=>String(k).trim().toLowerCase()==='ano');
+  const ano=key?String(row[key]??'').trim():'';
+  if(categoria&&spCategoriaPorReferencia(ano,referencia)!==categoria)return false;
+  return selecionados.size===0||selecionados.has(ano);
+ });
+}
+
 const SUPABASE_URL = 'https://jrudgjopfxfyyhnvgidz.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_VScGEvhYLgQSDGll2IQIsw_bsTQXRCO';
 const PROSOL_ACADEMY_URL = 'https://viniciusbolonheze.github.io/prosol-acadedmy/';
@@ -60,14 +448,19 @@ let gruposData = {
 };
 // Variável global para armazenar os exercícios que vêm do banco de dados
 let exerciciosSalvosNaNuvem = {};
+// A entrada aguarda esta leitura para que ela não sobrescreva uma leitura mais recente.
+let spLeituraInicialPrincipal=Promise.resolve();
 async function loadFromStorage() {
-    try {
-        const { data, error } = await _supabase.from('sistema_config').select('colunas, dados').eq('chave', 'principal').single();
-        if (!error && data) {
-            if (data.colunas && data.colunas.length > 0) excelColumns = data.colunas;
-            if (data.dados && data.dados.length > 0) excelData = data.dados;
-        }
-    } catch (err) { console.error('Erro de conexão:', err); }
+    spLeituraInicialPrincipal=(async()=>{
+        try {
+            const { data, error } = await _supabase.from('sistema_config').select('colunas, dados').eq('chave', 'principal').single();
+            if (!error && data) {
+                if (data.colunas && data.colunas.length > 0) excelColumns = data.colunas;
+                if (data.dados && data.dados.length > 0) excelData = data.dados;
+            }
+        } catch (err) { console.error('Erro de conexão:', err); }
+    })();
+    await spLeituraInicialPrincipal;
 
     const savedConvocacao = localStorage.getItem(STORAGE_CONVOCACAO_KEY);
     if (savedConvocacao) {
@@ -87,14 +480,119 @@ async function loadFromStorage() {
 }
 
 let saveQueue = Promise.resolve();
+let spPfBaseConfirmada=null;
 async function saveToStorage() {
     const payload = { chave: 'principal', colunas: excelColumns, dados: excelData, atualizado_em: new Date().toISOString() };
     saveQueue = saveQueue.then(async () => {
+        const spPfCopiaEnviada=JSON.stringify({colunas:payload.colunas,dados:payload.dados});
         const { error } = await _supabase.from('sistema_config').upsert(payload, { onConflict: 'chave' });
         if (error) { console.error('Erro ao salvar no Supabase:', error); alert('Não foi possível salvar os dados no banco.'); return false; }
+        spPfBaseConfirmada=spPfCopiaEnviada;
         return true;
     });
     return saveQueue;
+}
+
+// Salvamento manual adicional de Testes Físicos. A rotina automática permanece inalterada.
+let spPfSalvando=false,spPfNaoConfirmado=false,spPfConfirmacaoValida=false;
+window.addEventListener('beforeunload',function(e){
+ if(spPfSalvando||spPfNaoConfirmado){e.preventDefault();e.returnValue='';}
+});
+function spPfStatus(texto,erro){
+ const barra=document.querySelector('#testes-screen .pf-tabs-bar');if(!barra)return;
+ let el=document.getElementById('sp-pf-salvamento-status');
+ if(!el){el=document.createElement('span');el.id='sp-pf-salvamento-status';el.setAttribute('role','status');el.setAttribute('aria-live','polite');el.style.cssText='font-size:12px;font-weight:700;line-height:1.3;padding:4px 7px;';barra.appendChild(el);}
+ el.textContent=texto;el.style.color=erro?'#a00000':'#166534';
+}
+function spPfInstalarSalvar(){
+ const botao=document.querySelector('#testes-screen .pf-btn-close');if(!botao)return;
+ botao.type='button';botao.removeAttribute('onclick');botao.title='Salvar e conferir Testes Físicos';botao.setAttribute('aria-label','Salvar e conferir Testes Físicos');
+ botao.innerHTML='<svg aria-hidden="true" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 3h13l3 3v14H4z"/><path d="M7 3v6h9V3M7 20v-8h10v8M10 3v4"/></svg>';
+ botao.style.background='#1976d2';botao.style.borderColor='#0d47a1';botao.style.display='inline-flex';botao.style.alignItems='center';botao.style.justifyContent='center';
+ botao.onclick=spPfSalvarEConferir;
+ const corpo=document.getElementById('pf-tbody');
+ if(corpo&&!corpo.dataset.spPfAviso){
+  corpo.dataset.spPfAviso='1';
+  const alterou=e=>{if(e.target?.matches('input')&&spPfConfirmacaoValida){spPfConfirmacaoValida=false;spPfStatus('Novas alterações: clique no disquete para conferir.',true);}};
+  corpo.addEventListener('input',alterou);corpo.addEventListener('change',alterou);
+ }
+}
+if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',spPfInstalarSalvar);else spPfInstalarSalvar();
+function spPfPrazo(promessa){
+ let timer;const limite=new Promise((_,reject)=>{timer=setTimeout(()=>{const e=new Error('Tempo de conexão esgotado.');e.spPfTempo=true;reject(e);},15000);});
+ return Promise.race([promessa,limite]).finally(()=>clearTimeout(timer));
+}
+function spPfCanonico(v){
+ if(v===null||typeof v!=='object')return JSON.stringify(v);
+ if(Array.isArray(v))return '['+v.map(spPfCanonico).join(',')+']';
+ return '{'+Object.keys(v).sort().map(k=>JSON.stringify(k)+':'+spPfCanonico(v[k])).join(',')+'}';
+}
+function spPfBloquearTela(){
+ const anteriores=Array.from(document.body.children).map(el=>[el,el.hasAttribute('inert')]);
+ for(const [el] of anteriores)el.setAttribute('inert','');
+ const tela=document.createElement('div');tela.setAttribute('role','dialog');tela.setAttribute('aria-modal','true');tela.setAttribute('aria-label','Salvando e conferindo');tela.tabIndex=-1;
+ tela.style.cssText='position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:20px;';
+ const caixa=document.createElement('div');caixa.style.cssText='background:white;color:#222;padding:20px;border-radius:12px;max-width:360px;text-align:center;font:600 16px sans-serif;line-height:1.5';caixa.textContent='Salvando e conferindo os dados. Aguarde, sem fechar o sistema.';tela.appendChild(caixa);document.body.appendChild(tela);tela.focus();
+ return ()=>{tela.remove();for(const [el,tinha] of anteriores)if(!tinha)el.removeAttribute('inert');};
+}
+async function spPfSalvarEConferir(){
+ if(spPfSalvando)return;
+ // Finaliza o campo em edição antes da cópia; o onchange automático continua normal.
+ const ativo=document.activeElement;if(ativo&&ativo.matches?.('#pf-tbody input'))ativo.blur();
+ spPfSalvando=true;spPfNaoConfirmado=true;spPfConfirmacaoValida=false;spPfStatus('Salvando e conferindo...',false);
+ let liberar=()=>{};
+ try{
+  liberar=spPfBloquearTela();
+  const copia=JSON.parse(JSON.stringify({colunas:excelColumns,dados:excelData}));
+  if(!Array.isArray(copia.colunas)||!copia.colunas.length||!Array.isArray(copia.dados)||!copia.dados.length)throw new Error('Dados da planilha indisponíveis.');
+  // Aguarda toda gravação automática anterior. Uma fila rejeitada é recuperada apenas
+  // após ela terminar; uma gravação que ainda não respondeu nunca é duplicada.
+  const fila=saveQueue;let spPfFilaRecuperada=null;
+  try{await spPfPrazo(fila);}catch(e){if(e?.spPfTempo)throw e;if(saveQueue!==fila)throw new Error('Há gravações em andamento.');saveQueue=Promise.resolve();spPfFilaRecuperada=saveQueue;}
+  if(saveQueue!==fila){
+   // Só a própria recuperação pode substituir a fila enquanto a tela está bloqueada.
+   if(saveQueue!==spPfFilaRecuperada)throw new Error('Há gravações em andamento.');
+  }
+  if(spPfCanonico(JSON.parse(JSON.stringify({colunas:excelColumns,dados:excelData})))!==spPfCanonico(copia))throw new Error('Os dados mudaram durante a conferência.');
+  // O botão não substitui cegamente alterações de outra cópia do sistema.
+  const antes=await spPfPrazo(_supabase.from('sistema_config').select('colunas,dados,atualizado_em').eq('chave','principal').single());
+  if(antes.error||!antes.data||!Object.prototype.hasOwnProperty.call(antes.data,'atualizado_em'))throw (antes.error||new Error('Não foi possível verificar a versão dos dados.'));
+  if(!Array.isArray(antes.data.colunas)||!Array.isArray(antes.data.dados))throw new Error('O banco não retornou uma lista válida.');
+  const remoto=spPfCanonico({colunas:antes.data.colunas,dados:antes.data.dados});
+  const base=spPfBaseConfirmada?spPfCanonico(JSON.parse(spPfBaseConfirmada)):null;
+  if(remoto!==spPfCanonico(copia)&&(!base||remoto!==base)){const e=new Error('Os dados no banco mudaram desde a última gravação confirmada.');e.spPfConflito=true;throw e;}
+  const versao=antes.data.atualizado_em;
+  if(versao!==null&&typeof versao!=='string')throw new Error('A versão dos dados não é válida.');
+  const versaoMs=versao?Date.parse(versao):NaN;
+  const dataNova=new Date(Math.max(Date.now(),Number.isFinite(versaoMs)?versaoMs+1:0)).toISOString();
+  if(saveQueue!==fila && saveQueue!==spPfFilaRecuperada)throw new Error('Há gravações em andamento.');
+  const operacao=saveQueue.then(async()=>{
+   let q=_supabase.from('sistema_config').update({colunas:copia.colunas,dados:copia.dados,atualizado_em:dataNova}).eq('chave','principal');
+   q=versao===null?q.is('atualizado_em',null):q.eq('atualizado_em',versao);
+   const r=await q.select('atualizado_em');
+   if(r.error)throw r.error;if(!Array.isArray(r.data)||r.data.length!==1){const e=new Error('Os dados mudaram durante o salvamento.');e.spPfConflito=true;throw e;}return true;
+  });
+  // A mesma fila continua coordenando posteriores salvamentos automáticos.
+  saveQueue=operacao;let filaDaOperacao=operacao,erroOperacao=null;
+  try{await spPfPrazo(operacao);}catch(e){if(e?.spPfTempo)throw e;erroOperacao=e;if(saveQueue===operacao){saveQueue=Promise.resolve(false);filaDaOperacao=saveQueue;}console.warn('Testes Físicos: resposta de gravação não confirmada.',e);}
+  if(saveQueue!==filaDaOperacao)throw new Error('Há gravações posteriores em andamento.');
+  const retorno=await spPfPrazo(_supabase.from('sistema_config').select('colunas,dados').eq('chave','principal').single());
+  if(saveQueue!==filaDaOperacao)throw new Error('Há gravações posteriores em andamento.');
+  if(retorno.error)throw retorno.error;
+  if(!retorno.data||spPfCanonico({colunas:retorno.data.colunas,dados:retorno.data.dados})!==spPfCanonico(copia))throw (erroOperacao?.spPfConflito?erroOperacao:new Error('Os dados lidos não coincidem com os enviados.'));
+  if(spPfCanonico(JSON.parse(JSON.stringify({colunas:excelColumns,dados:excelData})))!==spPfCanonico(copia))throw new Error('A tela mudou durante a conferência.');
+  // Uma resposta negativa que efetivamente gravou pode deixar a fila rejeitada.
+  if(saveQueue===operacao)saveQueue=Promise.resolve(true);
+  spPfBaseConfirmada=JSON.stringify(copia);
+  spPfNaoConfirmado=false;spPfConfirmacaoValida=true;spPfStatus('Dados salvos e conferidos.',false);
+  liberar();liberar=()=>{};reiniciarTimerInatividadeSistema();
+  alert('Dados salvos e conferidos.');
+ }catch(e){
+  console.warn('Testes Físicos: salvamento não confirmado.',e);
+  spPfStatus('Salvamento não confirmado. Os dados continuam na tela.',true);
+  liberar();liberar=()=>{};
+  alert((e?.spPfConflito?'O banco mudou desde a última gravação confirmada; para não sobrescrever outros dados, este salvamento foi bloqueado. ':'Não foi possível confirmar o salvamento. Verifique a conexão e tente novamente pelo disquete. ')+'Os dados continuam na tela. Não feche nem atualize a página enquanto não conferir; se necessário, fotografe os valores.');
+ }finally{liberar();spPfSalvando=false;}
 }
 
 function atualizarCabecalhoSistema() {
@@ -187,7 +685,45 @@ function printFicha() {
 }
 
 /* === NAVEGAÇÃO === */
-function enterSystem() {
+// Conferência somente na entrada. Não grava nem altera a forma de salvar edições.
+let spEntradaEmAndamento=false;
+function spEntradaPrazo(promessa){
+    let timer;
+    const limite=new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('A conexão demorou para responder.')),15000);});
+    return Promise.race([promessa,limite]).finally(()=>clearTimeout(timer));
+}
+function spEntradaMensagem(texto,erro){
+    const tela=document.getElementById('login-screen'),card=tela?.querySelector('.login-card');
+    if(!card)return;
+    let msg=document.getElementById('sp-entrada-status');
+    if(!msg){msg=document.createElement('p');msg.id='sp-entrada-status';msg.setAttribute('role','status');msg.setAttribute('aria-live','polite');msg.style.cssText='margin:12px 0 0;line-height:1.4;font-size:14px;';card.appendChild(msg);}
+    msg.textContent=texto;msg.style.color=erro?'#a30000':'';
+}
+async function enterSystem() {
+    if(spEntradaEmAndamento)return;
+    spEntradaEmAndamento=true;
+    const botao=document.querySelector('#login-screen .btn-entrar');
+    if(botao)botao.disabled=true;
+    spEntradaMensagem('Carregando e conferindo os dados dos atletas...',false);
+    try{
+        // Impede que a leitura inicial, caso esteja lenta, substitua a leitura de entrada.
+        await spEntradaPrazo(spLeituraInicialPrincipal);
+        const {data,error}=await spEntradaPrazo(_supabase.from('sistema_config').select('colunas, dados').eq('chave','principal').single());
+        if(error)throw error;
+        if(!data||!Array.isArray(data.colunas)||!data.colunas.length||!data.colunas.every(c=>typeof c==='string')||!Array.isArray(data.dados)||!data.dados.every(r=>r&&typeof r==='object'&&!Array.isArray(r)))throw new Error('O banco não retornou uma lista de atletas válida.');
+        if(!data.dados.length)throw new Error('O banco retornou uma lista de atletas vazia. Por segurança, a entrada foi bloqueada.');
+        excelColumns=data.colunas;excelData=data.dados;
+        spPfBaseConfirmada=JSON.stringify({colunas:excelColumns,dados:excelData});
+        initExcelTable();populateEvalSelect();
+    }catch(e){
+        console.warn('Entrada bloqueada: não foi possível conferir os atletas.',e);
+        const detalhe=e?.message==='O banco retornou uma lista de atletas vazia. Por segurança, a entrada foi bloqueada.'?' O banco retornou uma lista vazia.':'';
+        spEntradaMensagem('Não foi possível confirmar os dados dos atletas.'+detalhe+' Confira a conexão e tente novamente.',true);
+        return;
+    }finally{
+        spEntradaEmAndamento=false;if(botao)botao.disabled=false;
+    }
+    spEntradaMensagem('',false);
     document.body.classList.add('app-v3-mode');
     if (typeof modernV3EnsureMenu === 'function') modernV3EnsureMenu();
     if (typeof modernV3BuildHome === 'function') modernV3BuildHome();
@@ -422,7 +958,7 @@ function spFichaRenderSimplificada(globalIndex) {
     const foto = getVal(['Foto', 'foto']);
     const altura = getEvalVal(['Altura', 'altura']);
     const peso = getEvalVal(['peso', 'peso']);
-    const alturapredita = getEvalVal(['alturapredita']);
+    const alturapredita = relatoriosAlturaPredita(row,evalNum) || '-';
     const subescapular = getEvalVal(['Dobras1', 'dobras1']);
     const triciptal = getEvalVal(['Dobras2', 'dobras2']);
     const supraIliaca = getEvalVal(['Dobras3', 'dobras3']);
@@ -571,7 +1107,7 @@ function ultimaAvaliacaoAtletaCadastro(row){
         const val=chave?row[chave]:'';
         return (val!==undefined&&val!==null&&String(val).trim()!=='')?String(val).trim():'-';
     };
-    return {numero:max,peso:get('peso'),altura:get('Altura'),alturaPredita:get('alturapredita')};
+    return {numero:max,peso:get('peso'),altura:get('Altura'),alturaPredita:relatoriosAlturaPredita(row,max)||'-'};
 }
 
 function textoAnotacaoAtletaCadastro(row){
@@ -967,8 +1503,15 @@ function switchPfTab(tabName, eventObj) {
 }
 
 function ensureCalculadoraButton(){let b=document.getElementById('btn-calculadora-fab');if(!b){b=document.createElement('div');b.id='btn-calculadora-fab';b.textContent='Calculadora';b.style.cssText='position:fixed;bottom:180px;right:30px;width:65px;height:65px;border-radius:50%;background:#f39c12;color:#fff;display:none;align-items:center;justify-content:center;box-shadow:0 4px 12px #0006;cursor:pointer;font-weight:bold;font-size:11px;z-index:9999;text-align:center';b.onclick=abrirCalculadoraAltura;document.body.appendChild(b);}}
-function abrirCalculadoraAltura(){let m=document.getElementById('calculadora-altura-modal');if(!m){m=document.createElement('div');m.className='escalacao-overlay';m.id='calculadora-altura-modal';document.body.appendChild(m)}m.innerHTML='<div class="calc-altura-card"><h3>Calculadora de Altura Predita</h3><label>Peso (kg)<input id="calc-peso" type="number" step="0.1"></label><label>Altura (m)<input id="calc-altura" type="number" step="0.01"></label><label>Data de nascimento<input id="calc-nasc" type="date"></label><label>Data da avaliação<input id="calc-aval" type="date"></label><label>Altura sentado (cm)<input id="calc-sentado" type="number" step="0.1"></label><div id="calc-resultado">Preencha os dados para calcular.</div><button onclick="calcularAlturaCalculadora()">Calcular</button><button onclick="document.getElementById(\'calculadora-altura-modal\').style.display=\'none\'">Fechar</button></div>';m.style.display='flex';document.getElementById('calc-aval').value=new Date().toISOString().slice(0,10)}
-function calcularAlturaCalculadora(){const p=parseFloat(document.getElementById('calc-peso').value),h=parseFloat(document.getElementById('calc-altura').value),s=parseFloat(document.getElementById('calc-sentado').value),n=new Date(document.getElementById('calc-nasc').value),a=new Date(document.getElementById('calc-aval').value);if(!p||!h||!s||isNaN(n)||isNaN(a))return alert('Preencha todos os campos.');const idade=(a-n)/86400000/365;const r=alturaPreditaCalculada(idade,p,h,s);document.getElementById('calc-resultado').innerHTML=`MO: ${r.mo.toFixed(2).replace('.',',')}<br>Categoria: ${r.categoria.toUpperCase()}<br><strong>Altura predita: ${(Math.floor(r.valor)/100).toFixed(2).replace('.',',')} m</strong>`}
+function abrirCalculadoraAltura(){let m=document.getElementById('calculadora-altura-modal');if(!m){m=document.createElement('div');m.className='escalacao-overlay';m.id='calculadora-altura-modal';document.body.appendChild(m)}m.innerHTML='<div class="calc-altura-card"><h3>Calculadora de Altura Predita</h3><label>Peso (kg)<input id="calc-peso" type="number" step="0.1"></label><label>Altura (m)<input id="calc-altura" type="number" step="0.01"></label><label>Data de nascimento<input id="calc-nasc" type="date"></label><label>Data da avaliação<input id="calc-aval" type="date"></label><label>Altura sentado (cm)<input id="calc-sentado" type="number" step="0.1"></label><label>Altura do pai (m, opcional)<input id="calc-pai" type="number" step="0.01"></label><label>Altura da mãe (m, opcional)<input id="calc-mae" type="number" step="0.01"></label><div id="calc-resultado">Preencha os dados para calcular.</div><button onclick="calcularAlturaCalculadora()">Calcular</button><button onclick="document.getElementById(\'calculadora-altura-modal\').style.display=\'none\'">Fechar</button></div>';m.style.display='flex';document.getElementById('calc-aval').value=new Date().toISOString().slice(0,10)}
+function calcularAlturaCalculadora(){
+ const p=document.getElementById('calc-peso').value,h=document.getElementById('calc-altura').value,s=document.getElementById('calc-sentado').value,n=document.getElementById('calc-nasc').value,a=document.getElementById('calc-aval').value,pai=document.getElementById('calc-pai').value,mae=document.getElementById('calc-mae').value;
+ const idade=spPreditaIdade(n,a),pn=spPreditaNumero(p),hn=spPreditaNumero(h),sn=spPreditaNumero(s);
+ if(!Number.isFinite(idade)||![pn,hn,sn].every(v=>Number.isFinite(v)&&v>0)||sn>=hn*100)return alert('Preencha datas e medidas válidas, incluindo altura sentado.');
+ const mo=alturaPreditaCalculada(idade,pn,hn,sn),r=spPreditaCalcular(idade,p,h,s,pai,mae);
+ if(r.erro)return alert(r.erro);
+ document.getElementById('calc-resultado').innerHTML=`MO: ${mo.mo.toFixed(2).replace('.',',')}<br>Categoria: ${mo.categoria.toUpperCase()}<br>Método: ${r.metodo}<br><strong>Altura predita: ${r.texto.replace('.',',')} m</strong>`;
+}
 
 function ensureTestAddButton() {
     let fab = document.getElementById('btn-add-athlete-pf-fab');
@@ -1058,11 +1601,58 @@ const tabelaAlturaCrescer = {
 };
 function alturaPreditaCalculada(idade,peso,alturaM,sentadoCm){
  const alturaCm=alturaM*100, pernas=alturaCm-sentadoCm;
- const mo=-9.236+(0.0002708*pernas*sentadoCm)-(0.001663*idade*pernas)+(0.007216*idade*sentadoCm)+(0.02292*(peso/alturaCm));
+ const mo=-9.236+(0.0002708*pernas*sentadoCm)-(0.001663*idade*pernas)+(0.007216*idade*sentadoCm)+(0.02292*((peso/alturaCm)*100));
  const maturidade=idade-mo; const categoria=maturidade<=13?'cedo':maturidade<=14.9?'medio':'tardio'; const tabela=tabelaAlturaCrescer[categoria];
  let a=tabela[0],b=tabela[tabela.length-1]; for(let i=1;i<tabela.length;i++){if(mo<=tabela[i][0]){a=tabela[i-1];b=tabela[i];break;}}
  const crescer=a[1]+(mo-a[0])*(b[1]-a[1])/(b[0]-a[0]); return {mo,maturidade,categoria,valor:alturaCm+crescer};
 }
+// Altura adulta: Khamis-Roche (tabela de referência masculina); fallback: método existente.
+// Os valores da tabela de referência não foram conferidos diretamente com o PDF da errata de 1995.
+const spKRCoeffs=[
+[4,-10.2567,1.23812,-.087235,.50286],[4.5,-10.719,1.15964,-.074454,.52887],[5,-11.0213,1.10674,-.064778,.53919],[5.5,-11.1556,1.0748,-.05776,.53691],[6,-11.1138,1.05923,-.052947,.52513],[6.5,-11.0221,1.05542,-.049892,.50692],[7,-10.9984,1.05877,-.048144,.48538],[7.5,-11.0214,1.06467,-.047256,.46361],[8,-11.0696,1.06853,-.046778,.44469],[8.5,-11.122,1.06572,-.046261,.43171],[9,-11.1571,1.05166,-.045254,.42776],[9.5,-11.1405,1.02174,-.043311,.43593],[10,-11.038,.97135,-.039981,.45932],[10.5,-10.8286,.89589,-.034814,.50101],[11,-10.4917,.81239,-.02905,.54781],[11.5,-10.0065,.74134,-.024167,.58409],[12,-9.3522,.68325,-.020076,.60927],[12.5,-8.6055,.63869,-.016681,.62279],[13,-7.8632,.60818,-.013895,.62407],[13.5,-7.1348,.59228,-.011624,.61253],[14,-6.4299,.59151,-.009776,.58762],[14.5,-5.7578,.60643,-.008261,.54875],[15,-5.1282,.63757,-.006988,.49536],[15.5,-4.5092,.68548,-.005863,.42687],[16,-3.9292,.75069,-.004795,.34271],[16.5,-3.4873,.83375,-.003695,.24231],[17,-3.283,.9352,-.00247,.1251],[17.5,-3.4156,1.05558,-.001027,-.0095]
+];
+function spPreditaNumero(v){const s=String(v??'').trim().replace(',','.');return /^(?:\d+\.?\d*|\.\d+)$/.test(s)?Number(s):NaN;}
+function spPreditaData(v){
+ const s=String(convertExcelDate(v)||'').trim();let m=s.match(/^(\d{1,2})[\/-](\d{1,2})[\/-](\d{4})$/),y,mo,d;
+ if(m){d=+m[1];mo=+m[2];y=+m[3];}else{m=s.match(/^(\d{4})-(\d{2})-(\d{2})(?:T.*)?$/);if(!m)return NaN;y=+m[1];mo=+m[2];d=+m[3];}
+ const t=Date.UTC(y,mo-1,d),dt=new Date(t);return dt.getUTCFullYear()===y&&dt.getUTCMonth()===mo-1&&dt.getUTCDate()===d?t:NaN;
+}
+function spPreditaIdade(nascimento,avaliacao){const n=spPreditaData(nascimento),a=spPreditaData(avaliacao);return Number.isFinite(n)&&Number.isFinite(a)&&a>n?(a-n)/86400000/365:NaN;}
+function spKhamisRoche(idade,peso,alturaM,paiM,maeM){
+ if(!Number.isFinite(idade)||idade<4||idade>17.5||![peso,alturaM,paiM,maeM].every(Number.isFinite)||peso<=0||alturaM<=0||paiM<=0||maeM<=0)return null;
+ let lo=spKRCoeffs[0],hi=spKRCoeffs[spKRCoeffs.length-1];for(let i=1;i<spKRCoeffs.length;i++){if(idade<=spKRCoeffs[i][0]){lo=spKRCoeffs[i-1];hi=spKRCoeffs[i];break;}}
+ const f=(idade-lo[0])/(hi[0]-lo[0]),c=lo.slice(1).map((v,i)=>v+f*(hi[i+1]-v));
+ const h=alturaM*100/2.54,w=peso/0.45359237,m=((paiM+maeM)*100/2)/2.54;
+ const valor=(c[0]+c[1]*h+c[2]*w+c[3]*m)*2.54;
+ return Number.isFinite(valor)&&valor>0?valor:null;
+}
+function spPreditaMetrosValido(v){const n=spPreditaNumero(v);return Number.isFinite(n)&&n>=0.8&&n<=2.5;}
+function spPreditaCalcular(idade,peso,altura,sentado,pai,mae,idadeAnterior=idade){
+ const p=spPreditaNumero(peso),h=spPreditaNumero(altura),s=spPreditaNumero(sentado),pa=String(pai??'').trim(),ma=String(mae??'').trim();
+ if(!Number.isFinite(idade)||idade<=0||!Number.isFinite(p)||p<=0||!Number.isFinite(h)||h<=0)return {erro:'Dados da avaliação incompletos ou inválidos.'};
+ if((pa&&!spPreditaMetrosValido(pa))||(ma&&!spPreditaMetrosValido(ma)))return {erro:'Altura dos pais inválida. Informe em metros, por exemplo 1,80.'};
+ if(pa&&ma){const valor=spKhamisRoche(idade,p,h,spPreditaNumero(pa),spPreditaNumero(ma));return valor===null?{erro:'Khamis-Roche indisponível para esta idade.'}:{valor,metodo:'Khamis-Roche',texto:(valor/100).toFixed(2)};}
+ if(!Number.isFinite(s)||s<=0||s>=h*100)return {erro:'Informe uma altura sentado válida para a fórmula atual.'};
+ const r=alturaPreditaCalculada(idadeAnterior,p,h,s);return Number.isFinite(r.valor)&&r.valor>0?{valor:r.valor,metodo:'Fórmula - Sherar',texto:(Math.floor(r.valor)/100).toFixed(2),mo:r.mo,categoria:r.categoria}:{erro:'Não foi possível calcular.'};
+}
+// MO independente da altura predita: usa a idade arredondada da planilha atual.
+function spMoDaAvaliacao(row,num){
+ const nasc=convertExcelDate(valorColunaExata(row,'Data de nascimento')),data=convertExcelDate(valorAvaliacao(row,'Data',num));
+ const idadeExata=spPreditaIdade(nasc,data),idade=spPreditaNumero(calcularIdadeAvaliacao(nasc,data));
+ const peso=spPreditaNumero(valorAvaliacao(row,'peso',num)),altura=spPreditaNumero(valorAvaliacao(row,'Altura',num)),sentado=spPreditaNumero(valorAvaliacao(row,'alturasentado',num));
+ if(!Number.isFinite(idadeExata)||![idade,peso,altura,sentado].every(v=>Number.isFinite(v)&&v>0)||sentado>=altura*100)return null;
+ const r=alturaPreditaCalculada(idade,peso,altura,sentado);return Number.isFinite(r.mo)?r.mo:null;
+}
+function spPreditaDaAvaliacao(row,num){
+ const nasc=convertExcelDate(valorColunaExata(row,'Data de nascimento')),data=convertExcelDate(valorAvaliacao(row,'Data',num)),pai=valorColunaExata(row,'Altura do pai'),mae=valorColunaExata(row,'Altura da mãe');
+ return spPreditaCalcular(spPreditaIdade(nasc,data),valorAvaliacao(row,'peso',num),valorAvaliacao(row,'Altura',num),valorAvaliacao(row,'alturasentado',num),pai,mae,spPreditaNumero(calcularIdadeAvaliacao(nasc,data)));
+}
+// Atualiza somente os resultados calculáveis do atleta editado; não apaga valores em caso de dados incompletos.
+function spPreditaAtualizarAvaliacoes(row){
+ const indices=new Set(Object.keys(row||{}).map(k=>String(k).match(/^data_?(\d+)$/i)).filter(Boolean).map(m=>Number(m[1])).filter(n=>Number.isSafeInteger(n)&&n>0));
+ for(const i of indices){const r=spPreditaDaAvaliacao(row,i);if(!r.erro){const key=Object.keys(row).find(k=>k.toLowerCase()===('alturapredita'+i).toLowerCase()||k.toLowerCase()===('alturapredita_'+i).toLowerCase())||'alturapredita'+i;row[key]=r.texto;if(!excelColumns.includes(key))excelColumns.push(key);}}
+}
+
 function normalizarTextoOrdenacaoPf(valor){
     return String(valor || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
 }
@@ -1089,7 +1679,7 @@ function getPfSortedEntries(selectedYear='todos'){
     return (excelData || []).map((row, rowIndex) => ({ row, rowIndex }))
         .filter(({ row }) => {
             const ano = String(valorColunaExata(row, 'Ano') || '').trim();
-            const cat=document.getElementById('ae-pf-cat')?.value;return cat?AE.categoria(aeIdRow(row),'testes')===cat:(selectedYear==='todos'?AE.estado.ready:AE.anos(aeIdRow(row),[selectedYear],'testes'));
+            const cat=document.getElementById('ae-pf-cat')?.value;return cat?(AE.estado.ready&&spCategoriaAno2027(AE.ano(aeIdRow(row),'testes'))===cat):(selectedYear==='todos'?AE.estado.ready:AE.anos(aeIdRow(row),[selectedYear],'testes'));
         })
         .sort((a, b) => {
             const anoA = getPfAnoOrdenacao(a.row);
@@ -1103,9 +1693,9 @@ function renderTabelaAntropometrica(evalNum, selectedYear, headerRow, tbody) {
     const colunas = [
         ['Ano','ano'], ['NOME COMPLETO','nome'], ['DATA NASCIMENTO','nascimento'],
         ['DATA AVALIAÇÃO','data'], ['IDADE','idade'], ['ALTURA','altura'],
-        ['ALT. SENTADO','sentado'], ['ALTURA PREDITA','predita'], ['PESO','peso'],
+        ['ALT. SENTADO','sentado'], ['ALTURA PREDITA','predita'], ['MATURITY OFFSET','mo'], ['PESO','peso'],
         ['SBE','sbe'], ['TRI','tri'], ['SPI','spi'], ['ABD','abd'],
-        ['SOMA DOBRAS','soma'], ['% DE GORDURA','gordura']
+        ['SOMA DOBRAS','soma'], ['% DE GORDURA','gordura'], ['ALTURA PAI (m)','pai'], ['ALTURA MÃE (m)','mae']
     ];
     colunas.forEach(c => { const th=document.createElement('th'); th.textContent=c[0]; if(c[1]==='predita'||c[1]==='idade'||c[1]==='soma'||c[1]==='gordura') th.style.color='#168a32'; headerRow.appendChild(th); });
     getPfSortedEntries(selectedYear).forEach(({row,rowIndex})=>{
@@ -1117,32 +1707,36 @@ function renderTabelaAntropometrica(evalNum, selectedYear, headerRow, tbody) {
         const gordura=((soma*0.153+5.783)/100);
         const gorduraTexto=(gordura*100).toFixed(2).replace('.',',')+'%';
         const gorduraKey='PercentualGordura'+evalNum;
-        const alturaPreditaKey='alturapredita'+evalNum;
-        const calculoPredita=alturaPreditaCalculada(
-            parseFloat(calcularIdadeAvaliacao(nascimento,dataAval).replace(',','.')) || 0,
-            parseFloat(String(valorAvaliacao(row,'peso',evalNum)).replace(',','.')) || 0,
-            parseFloat(String(valorAvaliacao(row,'Altura',evalNum)).replace(',','.')) || 0,
-            parseFloat(String(valorAvaliacao(row,'alturasentado',evalNum)).replace(',','.')) || 0
-        );
-        if (calculoPredita.valor) row[alturaPreditaKey]=(Math.floor(calculoPredita.valor)/100).toFixed(2);
+        const predicao=spPreditaDaAvaliacao(row,evalNum);
+        const moCalculado=spMoDaAvaliacao(row,evalNum);
         row[gorduraKey]=gordura;
         if (!excelColumns.includes(gorduraKey)) excelColumns.push(gorduraKey);
-        if (!excelColumns.includes(alturaPreditaKey)) excelColumns.push(alturaPreditaKey);
-        const valores={ano,nome:valorColunaExata(row,'NOME COMPLETO'),nascimento,data:dataAval,idade:calcularIdadeAvaliacao(nascimento,dataAval),altura:valorAvaliacao(row,'Altura',evalNum),sentado:valorAvaliacao(row,'alturasentado',evalNum),predita:(()=>{const r=alturaPreditaCalculada(calcularIdadeAvaliacao(nascimento,dataAval).replace(',','.'),parseFloat(String(valorAvaliacao(row,'peso',evalNum)).replace(',','.'))||0,parseFloat(String(valorAvaliacao(row,'Altura',evalNum)).replace(',','.'))||0,parseFloat(String(valorAvaliacao(row,'alturasentado',evalNum)).replace(',','.'))||0);return r.valor?(Math.floor(r.valor)/100).toFixed(2).replace('.',',')+' m':'-'})(),peso:valorAvaliacao(row,'peso',evalNum),sbe:nums[0]||'',tri:nums[1]||'',spi:nums[2]||'',abd:nums[3]||'',soma:soma ? soma.toFixed(1).replace('.',',') : '',gordura:gorduraTexto};
+        const valores={ano,nome:valorColunaExata(row,'NOME COMPLETO'),nascimento,data:dataAval,idade:calcularIdadeAvaliacao(nascimento,dataAval),altura:valorAvaliacao(row,'Altura',evalNum),sentado:valorAvaliacao(row,'alturasentado',evalNum),pai:valorColunaExata(row,'Altura do pai'),mae:valorColunaExata(row,'Altura da mãe'),predita:predicao.erro?'-':predicao.texto.replace('.',',')+' m',mo:moCalculado===null?'-':moCalculado.toFixed(2).replace('.',','),peso:valorAvaliacao(row,'peso',evalNum),sbe:nums[0]||'',tri:nums[1]||'',spi:nums[2]||'',abd:nums[3]||'',soma:soma ? soma.toFixed(1).replace('.',',') : '',gordura:gorduraTexto};
         const tr=document.createElement('tr');
-        colunas.forEach((c,i)=>{const td=document.createElement('td'), key=c[1], fixed=['idade','predita','soma','gordura'].includes(key); if(key==='ano'||key==='nome'||key==='nascimento'){td.textContent=valores[key];td.style.background='#f4f6f7';}else if(fixed){td.textContent=valores[key];td.style.background='#e8f5e9';td.style.fontWeight='bold';}else{const input=document.createElement('input');input.type='text';input.value=valores[key];input.onchange=e=>{let base={data:'Data',altura:'Altura',sentado:'alturasentado',peso:'peso',sbe:'Dobras1_',tri:'Dobras2_',spi:'Dobras3_',abd:'Dobras4_'}[key];if(base){const k=base+evalNum;excelData[rowIndex][k]=e.target.value;renderPfTable();saveToStorage();}};td.appendChild(input);}tr.appendChild(td);}); tbody.appendChild(tr);
+        colunas.forEach((c,i)=>{const td=document.createElement('td'),key=c[1],fixed=['idade','predita','mo','soma','gordura'].includes(key);
+            if(key==='ano'||key==='nome'||key==='nascimento'){td.textContent=valores[key];td.style.background='#f4f6f7';}
+            else if(fixed){td.textContent=valores[key];td.style.background='#e8f5e9';td.style.fontWeight='bold';if(key==='mo')td.title='Maturity Offset estimado em anos; calculado automaticamente.';if(key==='predita'){td.title=predicao.erro||('Método: '+predicao.metodo);if(!predicao.erro){const nota=document.createElement('small');nota.textContent=predicao.metodo==='Khamis-Roche'?'Khamis-Roche':'Fórmula - Sherar';nota.style.cssText='display:block;font-size:10px;font-weight:400;line-height:1.2';nota.style.color=predicao.metodo==='Khamis-Roche'?'#0057b8':'#087435';td.appendChild(nota);}}}
+            else{const input=document.createElement('input');input.type='text';input.value=valores[key];
+                const tamanho=key==='data'?10:(key==='pai'||key==='mae'?8:6);input.size=tamanho;input.style.width=tamanho+'ch';input.style.maxWidth='100%';input.style.minWidth='0';
+                if(key==='pai'||key==='mae'){input.inputMode='decimal';input.placeholder='Ex.: 1,80';input.title='Altura em metros; o mesmo valor aparece em todas as avaliações.';}
+                input.onchange=e=>{const r=excelData[rowIndex];
+                    if(key==='pai'||key==='mae'){const v=e.target.value.trim();if(v&&!spPreditaMetrosValido(v)){alert('Informe a altura em metros, entre 0,80 e 2,50. Exemplo: 1,80. O valor digitado permanece na tela para correção.');e.target.setAttribute('aria-invalid','true');return;}const nome=key==='pai'?'Altura do pai':'Altura da mãe';const k=Object.keys(r).find(x=>x.toLowerCase()===nome.toLowerCase())||nome;r[k]=v;if(!excelColumns.includes(k))excelColumns.push(k);}
+                    else{let base={data:'Data',altura:'Altura',sentado:'alturasentado',peso:'peso',sbe:'Dobras1_',tri:'Dobras2_',spi:'Dobras3_',abd:'Dobras4_'}[key];if(!base)return;const k=base+evalNum;r[k]=e.target.value;}
+                    spPreditaAtualizarAvaliacoes(r);renderPfTable();saveToStorage();};td.appendChild(input);}
+            tr.appendChild(td);}); tbody.appendChild(tr);
     });
 }
 
 function distanciaNivelResistencia(valor){
  const n=parseFloat(String(valor).replace(',', '.')); if(isNaN(n)) return '';
- const tabela={9.1:80,11.1:120,11.2:160,12.1:200,12.2:240,12.3:280,13.1:320,13.2:360,13.3:400,14.1:480,14.3:560,14.4:600,14.5:640,14.6:680,14.7:720,14.8:760,15.1:800,15.2:840,15.3:880,15.4:920,15.5:960,15.6:1000,15.7:1040,15.8:1080,16.1:1120,16.2:1160,16.3:1200,16.4:1240,16.5:1280,16.6:1320,16.7:1360,16.8:1400,17.1:1440,17.2:1480,17.3:1520,17.4:1560,17.5:1600,17.6:1640,17.7:1680,17.8:1720,18.1:1760,18.2:1800,18.3:1840,18.4:1880,18.5:1920,18.6:1960,18.7:2000,18.8:2040,19.1:2080,19.2:2120,19.3:2160,19.4:2200,19.5:2240,19.6:2280,19.7:2320,19.8:2360,20.1:2400,20.2:2440,20.3:2480,20.4:2520,20.5:2560,20.6:2600,20.7:2640,20.8:2680,21.1:2720,21.2:2760,21.3:2800,21.4:2840,21.5:2880,21.6:2920,21.7:2960,21.8:3000,22.1:3040,22.2:3080,22.3:3120,22.4:3160,22.5:3200,22.6:3240,22.7:3280,22.8:3320,23.1:3360,23.2:3400,23.3:3440,23.4:3480,23.5:3520,23.6:3560,23.7:3600,23.8:3640}; return tabela[Math.round(n*10)/10] ?? '';
+ const tabela={9.1:80,11.1:120,11.2:160,12.1:200,12.2:240,12.3:280,13.1:320,13.2:360,13.3:400,13.4:440,14.1:480,14.2:520,14.3:560,14.4:600,14.5:640,14.6:680,14.7:720,14.8:760,15.1:800,15.2:840,15.3:880,15.4:920,15.5:960,15.6:1000,15.7:1040,15.8:1080,16.1:1120,16.2:1160,16.3:1200,16.4:1240,16.5:1280,16.6:1320,16.7:1360,16.8:1400,17.1:1440,17.2:1480,17.3:1520,17.4:1560,17.5:1600,17.6:1640,17.7:1680,17.8:1720,18.1:1760,18.2:1800,18.3:1840,18.4:1880,18.5:1920,18.6:1960,18.7:2000,18.8:2040,19.1:2080,19.2:2120,19.3:2160,19.4:2200,19.5:2240,19.6:2280,19.7:2320,19.8:2360,20.1:2400,20.2:2440,20.3:2480,20.4:2520,20.5:2560,20.6:2600,20.7:2640,20.8:2680,21.1:2720,21.2:2760,21.3:2800,21.4:2840,21.5:2880,21.6:2920,21.7:2960,21.8:3000,22.1:3040,22.2:3080,22.3:3120,22.4:3160,22.5:3200,22.6:3240,22.7:3280,22.8:3320,23.1:3360,23.2:3400,23.3:3440,23.4:3480,23.5:3520,23.6:3560,23.7:3600,23.8:3640}; return tabela[Math.round(n*10)/10] ?? '';
 }
 function renderTabelaResistencia(evalNum, selectedYear, headerRow, tbody){
  ['Ano','NOME COMPLETO','DATA NASCIMENTO','DATA AVALIAÇÃO','NÍVEL','DISTÂNCIA'].forEach(x=>{const th=document.createElement('th');th.textContent=x;headerRow.appendChild(th)});
  getPfSortedEntries(selectedYear).forEach(({row,rowIndex})=>{let ano=String(valorColunaExata(row,'Ano')||'').trim();const tr=document.createElement('tr');const vals=[ano,valorColunaExata(row,'NOME COMPLETO'),convertExcelDate(valorColunaExata(row,'Data de nascimento')),convertExcelDate(valorAvaliacao(row,'Data',evalNum)),valorAvaliacao(row,'nivel',evalNum),''];vals[5]=distanciaNivelResistencia(vals[4]);vals.forEach((v,i)=>{const td=document.createElement('td');if(i<4)td.textContent=v;else if(i===4){const inp=document.createElement('input');inp.value=v;inp.onchange=e=>{row['nivel'+evalNum]=e.target.value;row['distancia'+evalNum]=distanciaNivelResistencia(e.target.value);saveToStorage();renderPfTable()};td.appendChild(inp)}else{td.textContent=v;td.style.background='#e8f5e9';td.style.fontWeight='bold'}tr.appendChild(td)});tbody.appendChild(tr)})}
 
 function renderPfTable() {
+    sp2027AtualizarFiltroTestes();
     const headerRow = document.getElementById('pf-header-row'); const tbody = document.getElementById('pf-tbody');
     if (!headerRow || !tbody) return; headerRow.innerHTML = ''; tbody.innerHTML = '';
     const evalNum = document.getElementById('pf-eval-select') ? document.getElementById('pf-eval-select').value : '1';
@@ -1519,7 +2113,7 @@ function gerarFichasTreino() {
             const fichaHTML = `
             <div class="ficha-grupo-card">
                 <div class="ficha-header-title">
-                    ${nomeCategoria} &nbsp;&nbsp;/&nbsp;&nbsp; Grupo ${numeroGrupo}
+                    ${nomeCategoria} &nbsp;&nbsp;/&nbsp;&nbsp; Grupo ${numeroGrupo}<br><small>Referência das médias: ${document.getElementById('grupo-referencia-select')?.value||'2027'} — ${document.getElementById('grupo-media-categoria-select')?.selectedOptions[0]?.textContent||'não selecionada'}</small>
                 </div>
 
                 <table class="ficha-table">
@@ -1810,7 +2404,8 @@ async function salvarNoSupabase() {
         return;
     }
     
-    const categoriaId = catSelect.value;
+    const categoriaId = spGruposChave2027(catSelect.value);
+    if(!categoriaId||spGrupoCarregadoCategoria!==categoriaId||spGrupoSalvando){alert('Aguarde a ficha desta categoria carregar ou salvar.');return;}
 
     // 1. Salva os grupos e atletas (que já funcionam perfeitamente)
     const paineisGrupos = Array.from(document.querySelectorAll('#grupos-screen .grupos-ficha-panel'));
@@ -1850,24 +2445,28 @@ async function salvarNoSupabase() {
         exercicios: exerciciosData
     };
 
-    const { error } = await _supabase
-        .from('configuracoes_categorias')
-        .upsert({ 
-            categoria_id: categoriaId, 
-            dados: payload, 
-            atualizado_em: new Date() 
-        });
-
-    if (error) {
-        console.error("Erro ao salvar no Supabase:", error.message);
-        alert("Erro ao salvar alterações na nuvem.");
-    } else {
-        console.log("Ficha e exercícios salvos com sucesso!");
-        alert("Alterações salvas com sucesso!");
-    }
+    const versaoAnterior=spGrupoVersao,existia=spGrupoExiste;
+    let agora=new Date();
+    // Timestamp sem fuso no banco: evita reutilizar o mesmo valor recebido.
+    if(versaoAnterior){const anteriorTexto=String(versaoAnterior).replace(' ','T'),comFuso=/(?:Z|[+-][0-9][0-9](?::?[0-9][0-9])?)$/i.test(anteriorTexto)?anteriorTexto:anteriorTexto+'Z',ms=Date.parse(comFuso);if(Number.isFinite(ms)&&ms===agora.getTime())agora=new Date(agora.getTime()+1);}
+    const valores={categoria_id:categoriaId,dados:payload,atualizado_em:agora.toISOString()};
+    spGrupoSalvando=true;
+    try{
+        let query;
+        if(existia){
+            query=_supabase.from('configuracoes_categorias').update(valores).eq('categoria_id',categoriaId);
+            query=versaoAnterior===null?query.is('atualizado_em',null):query.eq('atualizado_em',versaoAnterior);
+        }else query=_supabase.from('configuracoes_categorias').insert(valores);
+        const {data,error}=await query.select('atualizado_em').maybeSingle();
+        if(error||!data)throw error||new Error('A ficha foi alterada em outro dispositivo.');
+        if(spGrupoCarregadoCategoria===categoriaId){spGrupoExiste=true;spGrupoVersao=data.atualizado_em??null;}
+        alert('Alterações salvas com sucesso!');
+    }catch(e){console.warn('Não foi possível salvar ficha de grupos:',e);alert('Não foi possível salvar. A ficha pode ter mudado em outro dispositivo ou a conexão falhou. Copie suas alterações e recarregue antes de tentar novamente.');}
+    finally{spGrupoSalvando=false;}
 }
 
 async function carregarDoSupabase() {
+    const requisicao=++spGruposCargaSeq;spGrupoCarregadoCategoria='';
     const catSelect = document.getElementById('grupo-categoria-select');
     if (!catSelect || catSelect.selectedIndex <= 0) {
         for (let g in gruposData) {
@@ -1877,19 +2476,24 @@ async function carregarDoSupabase() {
         return;
     }
 
-    const categoriaId = catSelect.value;
+    const categoriaId = spGruposChave2027(catSelect.value);
+    if(!categoriaId)return;
+    exerciciosSalvosNaNuvem={};
+    const fichasAntigas=document.getElementById('fichas-render-container');if(fichasAntigas)fichasAntigas.replaceChildren();
 
     const { data, error } = await _supabase
         .from('configuracoes_categorias')
-        .select('dados')
+        .select('dados,atualizado_em')
         .eq('categoria_id', categoriaId)
         .maybeSingle();
 
+    if(requisicao!==spGruposCargaSeq||spGruposChave2027(catSelect.value)!==categoriaId)return;
     if (error) {
         console.error("Erro ao consultar o Supabase:", error.message);
         return;
     }
 
+    spGrupoCarregadoCategoria=categoriaId;spGrupoExiste=!!data;spGrupoVersao=data?.atualizado_em??null;
     for (let g in gruposData) {
         gruposData[g] = [];
     }
@@ -2023,17 +2627,14 @@ function getUltimaAvaliacao(row) {
     };
 }
 
-function initGruposFilter() {
-    const container = document.getElementById('grupos-anos-filter');
-    if (!container) return;
-    container.innerHTML = '';
-    const anos = ['2009', '2010', '2011', '2012', '2013', '2014', '2015', '2016', '2017', '2018'];
-    anos.forEach(ano => {
-        container.innerHTML += `<label><input type="checkbox" class="grupo-chk-ano" value="${ano}" onchange="renderGruposScreen()"> ${ano}</label>`;
-    });
+function initGruposFilter(){
+ spGruposInicializar2027();
+ const container=document.getElementById('grupos-anos-filter');
+ sp2027AtualizarCaixasAnos(container,excelData,'grupo-chk-ano',renderGruposScreen);
 }
 
 function renderGruposScreen() {
+    initGruposFilter();
     renderGruposLista();
     renderFichaGrupo();
     calcularMediaCategoria(); // Atualiza a média se houver categoria selecionada
@@ -2282,13 +2883,11 @@ function limparGrupo(grupoNome) {
 
 // Calcula as médias baseado APENAS nos anos da categoria escolhida, lendo do banco completo (excelData)
 function calcularMediaCategoria() {
-    const categoria = document.getElementById('grupo-categoria-select').value;
-    let anosCategoria = [];
-    
-    if (categoria === 'sub11') anosCategoria = ['2015', '2016', '2017', '2018'];
-    else if (categoria === 'sub12') anosCategoria = ['2014'];
-    else if (categoria === 'sub13') anosCategoria = ['2013'];
-    else if (categoria === 'sub16') anosCategoria = ['2009', '2010', '2011', '2012'];
+    spGruposAtualizarMediaOpcoes();
+    const categoria = document.getElementById('grupo-media-categoria-select')?.value||'';
+    const referencia = document.getElementById('grupo-referencia-select')?.value||'2027';
+    const cats=referencia==='2026'?spCategorias2026():spCategorias2027(excelData);
+    const anosCategoria=(cats[categoria]?.anos)||[];
 
     if (anosCategoria.length === 0) {
         document.getElementById('media-resistencia').textContent = `Resistência: -`;
@@ -2307,7 +2906,7 @@ function calcularMediaCategoria() {
         let anoAtleta = Object.keys(row).find(k => k.toLowerCase() === 'ano');
         anoAtleta = anoAtleta ? String(row[anoAtleta]).trim() : '';
 
-        if (aeFisicoCat(row) === categoria) {
+        if (spCategoriaPorReferencia(AE.ano(aeIdRow(row),'fisico'),referencia) === categoria) {
             const stats = getUltimaAvaliacao(row);
             
             const parseNum = (str) => {
@@ -2337,7 +2936,6 @@ function calcularMediaCategoria() {
     document.getElementById('media-agilidade').textContent = `Agilidade: ${formatMedia(sums.agil, counts.agil)}`;
     document.getElementById('media-potencia').textContent = `Potência: ${formatMedia(sums.pot, counts.pot)}`;
 }
-
 
 let atletaSelecionadoParaGrupo = null;
 
@@ -2506,14 +3104,10 @@ function openConvocacaoModal() { document.querySelectorAll('.screen').forEach(s=
 function closeConvocacaoModal() { document.getElementById('convocacao-modal').style.display = 'none'; }
 function renderConvocacaoScreen() {
     const yearsBar = document.getElementById('convocacao-years-bar'); if (!yearsBar) return;
-    yearsBar.innerHTML = '';
-    ['2009', '2010', '2011', '2012', '2013', '2014', '2015', '2016', '2017', '2018'].forEach(ano => {
-        const label = document.createElement('label'); label.style.cssText = 'display: flex; align-items: center; gap: 5px; cursor: pointer; font-weight: 500;';
-        const chk = document.createElement('input'); chk.type = 'checkbox'; chk.value = ano; chk.checked = false; chk.className = 'conv-year-chk'; chk.onchange = renderConvocacaoLists;
-        label.appendChild(chk); label.appendChild(document.createTextNode(ano)); yearsBar.appendChild(label);
-    });
+    sp2027AtualizarCaixasAnos(yearsBar,[...(excelData||[]),...sp2027AnosExtras()],'conv-year-chk',renderConvocacaoLists);
     renderConvocacaoLists();
 }
+
 function atualizarContadorConvocados() {
     const el = document.getElementById('convocacao-contador');
     if (el) el.textContent = 'Atletas convocados: ' + selectedConvocados.size;
@@ -2533,7 +3127,7 @@ function renderConvocacaoLists() {
 
     excelData.forEach((row, globalIndex) => {
         let anoAtleta = Object.keys(row).find(k => k.toLowerCase() === 'ano'); anoAtleta = anoAtleta ? String(row[anoAtleta]).trim() : '';
-        if (!selectedYears.includes(anoAtleta)) return;
+        if (!selectedYears.includes(spAnoFiltroAtletaConvocacao(row))) return;
 
         let nomeExibicao = Object.keys(row).find(k => k.toLowerCase().includes('apelido')); nomeExibicao = nomeExibicao && row[nomeExibicao] ? row[nomeExibicao] : '';
         if (!nomeExibicao) { let nm = Object.keys(row).find(k => k.toLowerCase().includes('nome')); nomeExibicao = nm && row[nm] ? row[nm] : 'Sem Nome'; }
@@ -3022,6 +3616,7 @@ let inicioInatividadeSistema=Date.now();
 function atualizarRelogioInatividade(){
     let el=document.getElementById('relogio-inatividade-sistema');
     if(!el){el=document.createElement('div');el.id='relogio-inatividade-sistema';el.title='Tempo para atualização automática';document.body.appendChild(el);}
+    if(spPfNaoConfirmado||spPfSalvando){el.textContent='↻ pausado';return;}
     const restante=Math.max(0,TEMPO_INATIVIDADE_SISTEMA-(Date.now()-inicioInatividadeSistema));
     const minutos=String(Math.floor(restante/60000)).padStart(2,'0');
     const segundos=String(Math.floor(restante%60000/1000)).padStart(2,'0');
@@ -3029,7 +3624,7 @@ function atualizarRelogioInatividade(){
 }
 function reiniciarTimerInatividadeSistema(){
     clearTimeout(timerInatividadeSistema);inicioInatividadeSistema=Date.now();atualizarRelogioInatividade();
-    timerInatividadeSistema=setTimeout(()=>window.location.reload(),TEMPO_INATIVIDADE_SISTEMA);
+    timerInatividadeSistema=setTimeout(()=>{if(spPfNaoConfirmado||spPfSalvando){reiniciarTimerInatividadeSistema();return;}window.location.reload();},TEMPO_INATIVIDADE_SISTEMA);
 }
 function iniciarRelogioInatividadeSistema(){
     ['mousedown','keydown','input','change','scroll','touchstart','pointerdown'].forEach(evt=>document.addEventListener(evt,reiniciarTimerInatividadeSistema,{passive:true}));
@@ -3040,11 +3635,21 @@ if(document.readyState==='loading') document.addEventListener('DOMContentLoaded'
 
 
 /* === MÓDULO JOGOS === */
+let spJogosTemporada=null;
+function spJogosProfessorChave(professor){return spJogosTemporada==='2027'?'2027::'+String(professor||'Geral'):String(professor||'Geral');}
 function openJogosProfessorModal(){
  let m=document.getElementById('jogos-professor-modal');if(!m){m=document.createElement('div');m.className='escalacao-overlay';m.id='jogos-professor-modal';document.body.appendChild(m)}
- const professores=['Christian Rondina','Eric Bergmann','Roberto Fonseca Jr.','Roberto Fonseca Jr. Sub 14','Vinícius Bolonheze'];
- m.innerHTML=`<div class="jogos-professor-card"><h3>Selecione o professor</h3><p>Escolha o banco de dados que deseja acessar:</p><div>${professores.map(p=>`<button onclick="selecionarProfessorJogos('${p}')">${p}</button>`).join('')}</div><button class="cancelar-jogos" onclick="fecharJogosProfessorModal()">Cancelar</button></div>`;
+ spJogosTemporada=null;
+ m.innerHTML='<div class="jogos-professor-card"><h3>Jogos — ano de referência</h3><p>Selecione a temporada dos jogos.</p><div><button type="button" onclick="spJogosEscolherTemporada(\'2026\')">2026</button><button type="button" onclick="spJogosEscolherTemporada(\'2027\')">2027</button></div><button class="cancelar-jogos" onclick="fecharJogosProfessorModal()">Cancelar</button></div>';
  m.style.display='flex';
+}
+function spJogosEscolherTemporada(temporada){
+ if(!['2026','2027'].includes(temporada))return;
+ spJogosTemporada=temporada;
+ const m=document.getElementById('jogos-professor-modal');if(!m)return;
+ const professores=temporada==='2027'?['Christian Rondina','Eric Bergmann','Roberto Fonseca Jr.']:['Christian Rondina','Eric Bergmann','Roberto Fonseca Jr.','Roberto Fonseca Jr. Sub 14','Vinícius Bolonheze'];
+ m.innerHTML=`<div class="jogos-professor-card"><h3>Selecione o professor — ${temporada}</h3><p>Escolha o banco de jogos desta temporada:</p><div>${professores.map(p=>`<button type="button" data-sp-professor="${escapeHtmlJogos(p)}">${escapeHtmlJogos(p)}</button>`).join('')}</div><button type="button" onclick="openJogosProfessorModal()">Voltar</button><button class="cancelar-jogos" onclick="fecharJogosProfessorModal()">Cancelar</button></div>`;
+ m.querySelectorAll('[data-sp-professor]').forEach(button=>button.addEventListener('click',()=>selecionarProfessorJogos(button.dataset.spProfessor)));
 }
 function fecharJogosProfessorModal(){
  const m=document.getElementById('jogos-professor-modal');if(m)m.style.display='none';
@@ -3058,7 +3663,7 @@ function renderJogosScreen(){
  const box=document.getElementById('generic-content');if(!box)return;
  const qtdAtivos=contarAtletasAtivosJogos();
  const modoAtivos=getJogosAtivosConfigRaw()===null?`${qtdAtivos} atleta(s) disponíveis`: `${qtdAtivos} atleta(s) ativo(s)`;
- box.innerHTML=`<div class="jogos-header"><h2>Jogos — ${professorJogosAtual||''}</h2><p>Banco de dados individual do professor<br><small>${modoAtivos}</small></p></div><div id="jogos-salvos-lista" class="jogos-salvos-lista"><p>Carregando jogos salvos...</p></div><button class="atletas-ativos-fab" onclick="abrirAtletasAtivosJogos()">Atletas Ativos <span>${qtdAtivos}</span></button><button class="novo-jogo-fab" onclick="novoJogo()">Novo Jogo</button>`;
+ box.innerHTML=`<div class="jogos-header"><h2>Jogos ${spJogosTemporada} — ${professorJogosAtual||''}</h2><p>Banco de dados individual do professor<br><small>${modoAtivos}</small></p></div><div id="jogos-salvos-lista" class="jogos-salvos-lista"><p>Carregando jogos salvos...</p></div><button class="atletas-ativos-fab" onclick="abrirAtletasAtivosJogos()">Atletas Ativos <span>${qtdAtivos}</span></button><button class="novo-jogo-fab" onclick="novoJogo()">Novo Jogo</button>`;
  carregarJogosSalvosProfessor();
 }
 
@@ -3068,7 +3673,7 @@ function getJogosAtivosTempSet(){
 }
 
 function chaveJogosAtivosProfessor(professor=professorJogosAtual){
- return 'prosol_cfa_jogos_ativos_v1_'+encodeURIComponent(professor||'geral');
+ return 'prosol_cfa_jogos_ativos_v1_'+encodeURIComponent(spJogosProfessorChave(professor||'geral'));
 }
 function getJogosAtivosConfigRaw(){
  const raw=localStorage.getItem(chaveJogosAtivosProfessor());
@@ -3080,6 +3685,10 @@ function normalizarTextoProfessorJogos(valor){
 }
 function anosPadraoJogosProfessor(professor=professorJogosAtual){
  const nome=normalizarTextoProfessorJogos(professor);
+ if(spJogosTemporada==='2027'){
+  const cat=nome.includes('christian')?'sub12':nome.includes('eric')?'sub13':nome.includes('roberto')?'sub15':null;
+  return cat?spAnosCadastrados2027(excelData).filter(ano=>spCategoriaAno2027(ano)===cat):[];
+ }
  if(nome.includes('christian')) return ['2015','2016','2017','2018'];
  if(nome.includes('eric')) return ['2014'];
  if(nome.includes('vinicius')) return ['2013'];
@@ -3147,7 +3756,7 @@ function abrirAtletasAtivosJogos(){
  window.__jogosAtivosTempSet=new Set((cfgAtivosSalvos===null?[]:getJogosAtletasAtivosIndices()).map(i=>String(i)));
  let m=document.getElementById('atletas-ativos-jogos-modal');
  if(!m){m=document.createElement('div');m.className='escalacao-overlay';m.id='atletas-ativos-jogos-modal';document.body.appendChild(m)}
- const anos=['2009','2010','2011','2012','2013','2014','2015','2016','2017','2018'];
+ const anos=spAnosCadastrados2027(excelData);
  m.innerHTML=`<div class="atletas-ativos-card"><div class="novo-jogo-title"><b>Atletas Ativos — ${professorJogosAtual||''}</b><button onclick="document.getElementById('atletas-ativos-jogos-modal').style.display='none'">×</button></div><div class="ativos-toolbar"><input id="busca-atleta-ativo-jogos" placeholder="Buscar atleta..." oninput="renderAtletasAtivosJogosLista()"><div class="ativos-anos">${anos.map(a=>`<label><input type="checkbox" class="jogo-ativo-ano" value="${a}" onchange="renderAtletasAtivosJogosLista()"> ${a}</label>`).join('')}</div><div class="ativos-acoes"><button onclick="marcarAtletasAtivosFiltrados(true)">Marcar filtrados</button><button onclick="marcarAtletasAtivosFiltrados(false)">Desmarcar filtrados</button><button onclick="getJogosAtivosTempSet().clear();renderAtletasAtivosJogosLista()">Limpar</button></div><p>Escolha os atletas que ficarão disponíveis em todos os jogos deste professor. Se nada for salvo, será usado o padrão de anos deste professor.</p></div><div id="jogos-atletas-ativos-lista"></div><div class="ativos-footer"><strong id="jogos-ativos-contador"></strong><div><button class="salvar-jogo" onclick="salvarAtletasAtivosJogos()">Salvar Ativos</button><button class="cancelar-ativos" onclick="document.getElementById('atletas-ativos-jogos-modal').style.display='none'">Cancelar</button></div></div></div>`;
  m.style.display='flex';
  renderAtletasAtivosJogosLista();
@@ -3385,7 +3994,7 @@ function dadosAtletasJogo(){
  });
 }
 async function proximoNumeroJogoProfessor(professor){
- const {data,error}=await _supabase.from('jogos').select('numero_jogo').eq('professor',professor).order('numero_jogo',{ascending:false}).limit(1);
+ const {data,error}=await _supabase.from('jogos').select('numero_jogo').eq('professor',spJogosProfessorChave(professor)).order('numero_jogo',{ascending:false}).limit(1);
  if(error)throw error;
  const ultimo=data&&data.length?parseInt(data[0].numero_jogo,10):0;
  return (isNaN(ultimo)?0:ultimo)+1;
@@ -3394,16 +4003,16 @@ function escapeHtmlJogos(valor){
  return String(valor??'').replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#039;'}[ch]));
 }
 async function buscarJogoSalvoPorId(id){
- const {data,error}=await _supabase.from('jogos').select('id,professor,numero_jogo,nome,dados,criado_em').eq('id',id).single();
+ const {data,error}=await _supabase.from('jogos').select('id,professor,numero_jogo,nome,dados,criado_em').eq('id',id).eq('professor',spJogosProfessorChave(professorJogosAtual||'Geral')).single();
  if(error||!data){console.error(error);alert('Não foi possível carregar o jogo salvo.');return null;}
  return data;
 }
 async function carregarJogosSalvosProfessor(){
  const box=document.getElementById('jogos-salvos-lista');if(!box)return;
  const professor=professorJogosAtual||'Geral';
- const {data,error}=await _supabase.from('jogos').select('id,numero_jogo,nome,dados,criado_em').eq('professor',professor).order('numero_jogo',{ascending:false});
+ const {data,error}=await _supabase.from('jogos').select('id,numero_jogo,nome,dados,criado_em').eq('professor',spJogosProfessorChave(professor)).order('numero_jogo',{ascending:false});
  if(error){
-  box.innerHTML='<div class="jogos-salvos-card"><strong>Banco de jogos ainda não configurado.</strong><br><small>Crie a tabela <b>jogos</b> no Supabase usando o SQL que combinamos.</small></div>';
+  box.innerHTML='<div class="jogos-salvos-card"><strong>Banco de jogos ainda não configurado.</strong><br><small>Verifique a conexão e as permissões antes de tentar novamente.</small></div>';
   return;
  }
  if(!data||!data.length){box.innerHTML='<div class="jogos-salvos-card">Nenhum jogo salvo para este professor.</div>'+renderEstatisticasJogosProfessor(calcularEstatisticasJogosProfessor([]))+renderBotaoRelatorioJogosProfessor(false);return;}
@@ -3435,7 +4044,8 @@ async function verDetalhesJogoSalvo(id){
 async function excluirJogoSalvo(id){
  const jogo=await buscarJogoSalvoPorId(id);if(!jogo)return;
  if(!confirm('Excluir permanentemente o jogo salvo?\n\n'+jogo.nome))return;
- const {error}=await _supabase.from('jogos').delete().eq('id',id);
+ const {data:removido,error}=await _supabase.from('jogos').delete().eq('id',id).eq('professor',spJogosProfessorChave(professorJogosAtual||'Geral')).select('id').maybeSingle();
+ if(!error&&!removido){alert('Jogo não encontrado nesta temporada ou não removido.');return;}
  if(error){console.error(error);alert('Erro ao excluir jogo. Verifique as permissões no Supabase.');return;}
  alert('Jogo excluído com sucesso.');
  carregarJogosSalvosProfessor();
@@ -3720,7 +4330,7 @@ async function gerarRelatorioJogosPDFMobileDireto(jogos,professor){
 }
 async function abrirRelatorioJogosProfessor(){
  const professor=professorJogosAtual||'Geral';
- const {data,error}=await _supabase.from('jogos').select('id,professor,numero_jogo,nome,dados,criado_em').eq('professor',professor).order('numero_jogo',{ascending:true});
+ const {data,error}=await _supabase.from('jogos').select('id,professor,numero_jogo,nome,dados,criado_em').eq('professor',spJogosProfessorChave(professor)).order('numero_jogo',{ascending:true});
  if(error){console.error(error);alert('Erro ao carregar jogos para o relatório.');return;}
  if(!data||!data.length){alert('Nenhum jogo salvo para gerar relatório.');return;}
  if(typeof prosolIsMobile==='function'&&prosolIsMobile()&&window.jspdf&&window.jspdf.jsPDF){try{if(await gerarRelatorioJogosPDFMobileDireto(data,professor))return;}catch(e){console.error('Falha no PDF direto mobile:',e);}}
@@ -3737,11 +4347,12 @@ async function salvarJogoSupabase(){
  const placarProsol=numeroValorJogo('#novo-jogo-modal .jogo-placar-prosol');
  const placarAdversario=numeroValorJogo('#novo-jogo-modal .jogo-placar-adversario');
  if(!dataISO)return alert('Informe a data do jogo antes de salvar.');
+ if(spJogosTemporada==='2027'&&dataISO.slice(0,4)!=='2027')return alert('Para salvar na temporada 2027, informe uma data de 2027.');
  if(!adversario)return alert('Informe o adversário antes de salvar.');
  let numeroJogo;
  try{numeroJogo=editando&&editando.numero_jogo?editando.numero_jogo:await proximoNumeroJogoProfessor(professor);}catch(error){
   console.error(error);
-  alert('Não foi possível acessar a tabela jogos no Supabase. Crie a tabela jogos antes de salvar.');
+  alert('Não foi possível acessar a tabela jogos no Supabase. Verifique a conexão e tente novamente.');
   return;
  }
  const nomeJogo=`Jogo ${numeroJogo} - ${dataBR} - CFA Prosol ${placarProsol} x ${placarAdversario} ${adversario}`;
@@ -3761,10 +4372,11 @@ async function salvarJogoSupabase(){
   convocacao:conv?{nome:conv.nome}:(editando&&editando.convocacaoNome?{nome:editando.convocacaoNome}:null),
   atletas:dadosAtletasJogo()
  };
- const payload={professor,numero_jogo:numeroJogo,nome:nomeJogo,dados,atualizado_em:new Date().toISOString()};
+ const payload={professor:spJogosProfessorChave(professor),numero_jogo:numeroJogo,nome:nomeJogo,dados,atualizado_em:new Date().toISOString()};
  let error;
  if(editando&&editando.id){
-  ({error}=await _supabase.from('jogos').update(payload).eq('id',editando.id));
+  const resposta=await _supabase.from('jogos').update(payload).eq('id',editando.id).eq('professor',spJogosProfessorChave(professor)).select('id').maybeSingle();
+  error=resposta.error;if(!error&&!resposta.data){alert('Jogo não encontrado nesta temporada ou não atualizado.');return;}
  }else{
   ({error}=await _supabase.from('jogos').insert(payload));
  }
@@ -3775,7 +4387,7 @@ async function salvarJogoSupabase(){
 }
 async function abrirCarregarJogoSalvoModal(){
  const professor=professorJogosAtual||'Geral';
- const {data,error}=await _supabase.from('jogos').select('id,numero_jogo,nome,dados,criado_em').eq('professor',professor).order('numero_jogo',{ascending:false});
+ const {data,error}=await _supabase.from('jogos').select('id,numero_jogo,nome,dados,criado_em').eq('professor',spJogosProfessorChave(professor)).order('numero_jogo',{ascending:false});
  if(error){alert('Erro ao carregar jogos salvos. Verifique a tabela jogos no Supabase.');console.error(error);return;}
  if(!data||!data.length){alert('Nenhum jogo salvo para este professor.');return;}
  window.__jogosSalvosCarregarTemp=data;
@@ -3832,9 +4444,8 @@ function aplicarJogoSalvoParaEdicao(jogo){
  renderNovoJogoListaAtletas();
 }
 
-
 /* === MÓDULO RELATÓRIOS === */
-function relatoriosAnosDisponiveis(){return ['2009','2010','2011','2012','2013','2014','2015','2016','2017','2018'];}
+function relatoriosAnosDisponiveis(){return spAnosCadastrados2027([...(excelData||[]),...sp2027AnosExtras()]);}
 function relatoriosTipos(){return {antropometricas:'Medidas Antropométricas',resistencia:'Resistência',potencia:'Potência',velocidade:'Velocidade',agilidade:'Agilidade',todos:'Todos'};}
 function relatoriosMaxAvaliacao(){
  let max=1;
@@ -3903,15 +4514,7 @@ function relatoriosGordura(row,evalNum){
  return relatoriosNum(resultado)===5.78?'':resultado;
 }
 function relatoriosAlturaPredita(row,evalNum){
- const salvo=relatoriosValorAvaliacao(row,'alturapredita',evalNum); if(String(salvo||'').trim())return String(salvo).replace('.',',');
- const nasc=relatoriosNascimento(row), dataAval=convertExcelDate(relatoriosValorAvaliacao(row,'Data',evalNum));
- const idade=relatoriosNum(calcularIdadeAvaliacao(nasc,dataAval));
- const peso=relatoriosNum(relatoriosValorAvaliacao(row,'peso',evalNum));
- const altura=relatoriosNum(relatoriosValorAvaliacao(row,'Altura',evalNum));
- const sentado=relatoriosNum(relatoriosValorAvaliacao(row,'alturasentado',evalNum));
- if([idade,peso,altura,sentado].some(v=>isNaN(v)||v<=0))return '';
- const r=alturaPreditaCalculada(idade,peso,altura,sentado);
- return r&&r.valor?(Math.floor(r.valor)/100).toFixed(2).replace('.',','):'';
+ const r=spPreditaDaAvaliacao(row,evalNum);return r.erro?'':r.texto.replace('.',',');
 }
 function relatoriosColunas(tipo){
  const base=[{key:'nome',label:'Nome',type:'text'},{key:'nascimento',label:'Data de Nascimento',type:'date'}];
@@ -3920,7 +4523,7 @@ function relatoriosColunas(tipo){
  if(tipo==='potencia')return base.concat([{key:'salto1',label:'Salto 1',type:'num'},{key:'salto2',label:'Salto 2',type:'num'},{key:'salto3',label:'Salto 3',type:'num'},{key:'melhorSalto',label:'Melhor Salto',type:'num'}]);
  if(tipo==='velocidade')return base.concat([{key:'aceleracao',label:'Aceleração',type:'num'},{key:'velocidade',label:'Velocidade',type:'num'}]);
  if(tipo==='agilidade')return base.concat([{key:'agilidade',label:'Agilidade',type:'num'}]);
- return base.concat([{key:'peso',label:'Peso',type:'num'},{key:'altura',label:'Altura',type:'num'},{key:'predita',label:'Altura Predita',type:'num'},{key:'gordura',label:'% de Gordura',type:'num'},{key:'distancia',label:'Distância',type:'num'},{key:'melhorSalto',label:'Salto',type:'num'},{key:'aceleracao',label:'Aceleração',type:'num'},{key:'velocidade',label:'Velocidade',type:'num'},{key:'agilidade',label:'Agilidade',type:'num'}]);
+ return base.concat([{key:'peso',label:'Peso',type:'num'},{key:'altura',label:'Altura',type:'num'},{key:'predita',label:'Altura Predita',type:'num'},{key:'mo',label:'MO',type:'num'},{key:'gordura',label:'% de Gordura',type:'num'},{key:'distancia',label:'Distância',type:'num'},{key:'melhorSalto',label:'Salto',type:'num'},{key:'aceleracao',label:'Aceleração',type:'num'},{key:'velocidade',label:'Velocidade',type:'num'},{key:'agilidade',label:'Agilidade',type:'num'}]);
 }
 function relatoriosLinha(row,evalNum){
  const aceleracao=relatoriosValorAvaliacao(row,'Aceleraçãofinal',evalNum)||relatoriosMediaCampo(row,'aceleração',evalNum);
@@ -3932,6 +4535,7 @@ function relatoriosLinha(row,evalNum){
   altura:relatoriosValorAvaliacao(row,'Altura',evalNum),
   peso:relatoriosValorAvaliacao(row,'peso',evalNum),
   predita:relatoriosAlturaPredita(row,evalNum),
+  mo:(()=>{const v=spMoDaAvaliacao(row,evalNum);return v===null?'':v.toFixed(2).replace('.',',');})(),
   gordura:relatoriosGordura(row,evalNum),
   nivel:relatoriosValorAvaliacao(row,'nivel',evalNum),
   distancia:relatoriosDistancia(row,evalNum),
@@ -3954,7 +4558,7 @@ async function openRelatoriosModal(){
  const maxEval=relatoriosMaxAvaliacao();
  window.__relatoriosSort={key:'anoNome',dir:'asc'};
  window.__relatorioAtletaSelecionadoIndex=null;
- m.innerHTML=`<div class="relatorios-card"><div class="relatorios-top"><div class="relatorios-left"><select id="relatorio-tipo-select" onchange="relatoriosResetSort();renderRelatoriosTabela()">${Object.keys(tipos).map(k=>`<option value="${k}" ${k==='todos'?'selected':''}>${tipos[k]}</option>`).join('')}</select><label class="ae-physical-filter">Categoria<select id="ae-rel-cat" onchange="document.querySelectorAll('.relatorio-ano-chk').forEach(e=>e.checked=false);relatoriosResetSort();renderRelatoriosTabela()"><option value="">Anos selecionados / todos</option>${Object.entries(AE.categorias).map(([k,c])=>'<option value="'+k+'">'+c.label+'</option>').join('')}</select></label></div><h2 id="relatorios-titulo">Todos</h2><div class="relatorios-anos">${relatoriosAnosDisponiveis().map(a=>`<label><input type="checkbox" class="relatorio-ano-chk" value="${a}" onchange="document.getElementById('ae-rel-cat').value='';relatoriosResetSort();renderRelatoriosTabela()"> ${a}</label>`).join('')}</div><div class="relatorios-actions"><button onclick="closeRelatoriosModal()">Fechar</button><button onclick="exportarRelatorioPDF()">PDF</button></div></div><div class="relatorios-table-wrap"><table id="relatorios-table"><thead><tr id="relatorios-head"></tr></thead><tbody id="relatorios-body"></tbody></table></div><div class="relatorios-bottom"><select id="relatorio-eval-select" onchange="renderRelatoriosTabela()">${Array.from({length:maxEval},(_,i)=>i+1).map(n=>`<option value="${n}" ${n===maxEval?'selected':''}>Avaliação ${n}</option>`).join('')}</select><button id="btn-relatorio-individual" class="relatorio-individual-btn" onclick="gerarRelatorioFisicoIndividual()" disabled>Relatório Físico Individual</button></div></div>`;
+ m.innerHTML=`<div class="relatorios-card"><div class="relatorios-top"><div class="relatorios-left"><select id="relatorio-tipo-select" onchange="relatoriosResetSort();renderRelatoriosTabela()">${Object.keys(tipos).map(k=>`<option value="${k}" ${k==='todos'?'selected':''}>${tipos[k]}</option>`).join('')}</select><label class="ae-physical-filter">Categoria<select id="ae-rel-cat" onchange="document.querySelectorAll('.relatorio-ano-chk').forEach(e=>e.checked=false);relatoriosResetSort();renderRelatoriosTabela()"><option value="">Anos selecionados / todos</option>${Object.entries(sp2027CategoriasComExtras()).map(([k,c])=>'<option value="'+k+'">'+c.label+'</option>').join('')}</select></label></div><h2 id="relatorios-titulo">Todos</h2><div class="relatorios-anos">${relatoriosAnosDisponiveis().map(a=>`<label><input type="checkbox" class="relatorio-ano-chk" value="${a}" onchange="document.getElementById('ae-rel-cat').value='';relatoriosResetSort();renderRelatoriosTabela()"> ${a}</label>`).join('')}</div><div class="relatorios-actions"><button onclick="closeRelatoriosModal()">Fechar</button><button onclick="exportarRelatorioPDF()">PDF</button></div></div><div class="relatorios-table-wrap"><table id="relatorios-table"><thead><tr id="relatorios-head"></tr></thead><tbody id="relatorios-body"></tbody></table></div><div class="relatorios-bottom"><select id="relatorio-eval-select" onchange="renderRelatoriosTabela()">${Array.from({length:maxEval},(_,i)=>i+1).map(n=>`<option value="${n}" ${n===maxEval?'selected':''}>Avaliação ${n}</option>`).join('')}</select><button id="btn-relatorio-individual" class="relatorio-individual-btn" onclick="gerarRelatorioFisicoIndividual()" disabled>Relatório Físico Individual</button></div></div>`;
  m.style.display='flex';
  renderRelatoriosTabela();
 }
@@ -4048,7 +4652,7 @@ function aplicarExtrasSalvosTrabalho(){/* Campos antigos dos PDFs não definem m
 function trabalhoAtletasPorAnos(anos){return (excelData||[]).map((row,index)=>({row,index,id:trabalhoIdentidadeAtleta(index)})).filter(a=>a.id.nomeCompleto&&a.id.nascimento&&anos.includes(a.id.ano)).sort((a,b)=>a.id.ano.localeCompare(b.id.ano)||a.id.apelido.localeCompare(b.id.apelido,'pt-BR'));}
 function trabalhoTodosAtletas(){return (excelData||[]).map((row,index)=>({row,index,id:trabalhoIdentidadeAtleta(index)})).filter(a=>a.id.nomeCompleto&&a.id.nascimento).sort((a,b)=>a.id.ano.localeCompare(b.id.ano)||a.id.apelido.localeCompare(b.id.apelido,'pt-BR'));}
 function inicializarEstadoTrabalhoDiario(){
- const cats=categoriasTrabalhoDiarioConfig();
+ const cats=spDocsCategorias2027();
  Object.keys(cats).forEach(id=>{
   if(!trabalhoDiarioEstado[id]){
    const padrao=trabalhoAtletasPorAnos(cats[id].anos).map(a=>trabalhoChaveAtleta(a.id));
@@ -4080,9 +4684,11 @@ async function carregarTrabalhosDiariosAtuais(){
  try{
   const {data,error}=await _supabase.from('trabalhos_diarios').select('*');
   if(error){console.warn('Tabela trabalhos_diarios não carregada:',error.message);return;}
+  for(const k of Object.keys(trabalhoDiarioEstado))trabalhoDiarioEstado[k].registro=null;
   for(const r of (data||[])){
-   if(!trabalhoDiarioEstado[r.categoria_id]) continue;
-   trabalhoDiarioEstado[r.categoria_id].registro=r;
+   const categoria=Object.keys(spDocsCategorias2027()).find(c=>spDocsProprio2027(r,c));
+   if(!categoria||!trabalhoDiarioEstado[categoria])continue;
+   trabalhoDiarioEstado[categoria].registro=r;
    // Mantém pré-selecionados os atletas extras usados no envio anterior.
    aplicarExtrasSalvosTrabalho(r.categoria_id, r.atletas || []);
   }
@@ -4094,21 +4700,21 @@ async function openTrabalhoDiarioModal(){
  await carregarTrabalhosDiariosAtuais();
  let m=document.getElementById('trabalho-diario-modal');
  if(!m){m=document.createElement('div');m.id='trabalho-diario-modal';m.className='trabalho-diario-overlay';document.body.appendChild(m);m.addEventListener('click',e=>{if(e.target===m)closeTrabalhoDiarioModal();});}
- const cats=categoriasTrabalhoDiarioConfig();
- m.innerHTML=`<div class="trabalho-diario-card"><button class="trabalho-diario-close" onclick="closeTrabalhoDiarioModal()">×</button><h2>Trabalho Diário</h2><p class="trabalho-diario-sub">Envie o PDF do trabalho por categoria. Cada novo envio substitui o trabalho anterior da categoria.</p><div class="trabalho-diario-grid">${Object.keys(cats).map(id=>renderTrabalhoDiarioCategoriaHTML(id)).join('')}</div></div>`;
+ const cats=spDocsCategorias2027();
+ m.innerHTML=`<div class="trabalho-diario-card"><button class="trabalho-diario-close" onclick="closeTrabalhoDiarioModal()">×</button><h2>Trabalho Diário</h2><p class="trabalho-diario-sub">Envie o PDF do trabalho por categoria. Cada envio substitui o documento atual de 2027. O Portal ainda precisa ser adequado às novas categorias.</p><div class="trabalho-diario-grid">${Object.keys(cats).map(id=>renderTrabalhoDiarioCategoriaHTML(id)).join('')}</div></div>`;
  m.style.display='flex';
 }
 function closeTrabalhoDiarioModal(){const m=document.getElementById('trabalho-diario-modal');if(m)m.style.display='none';}
-function trabalhoExtrasSelecionados(catId){return aeExtrasCat(catId,'trabalho');}
-function renderTrabalhoExtrasHTML(catId){const list=aeExtrasCat(catId,'trabalho');return '<div class="td-extras">'+list.map(a=>'<span>+ '+aeEsc(a.id.apelido||a.id.nomeCompleto)+' — '+aeEsc(a.id.ano)+'</span>').join('')+aeTextoCentral()+'</div>';}
+function trabalhoExtrasSelecionados(catId){return spDocsExtrasCat(catId,'trabalho');}
+function renderTrabalhoExtrasHTML(catId){const list=spDocsExtrasCat(catId,'trabalho');return '<div class="td-extras">'+list.map(a=>'<span>+ '+aeEsc(a.id.apelido||a.id.nomeCompleto)+' — '+aeEsc(a.id.ano)+'</span>').join('')+aeTextoCentral()+'</div>';}
 function removerExtraTrabalhoDiario(){openAtletasExtras();}
 function renderTrabalhoDiarioCategoriaHTML(catId){
- const cat=categoriasTrabalhoDiarioConfig()[catId];
+ const cat=spDocsCategorias2027()[catId];
  const estado=trabalhoDiarioEstado[catId];
- const count=aeAtletasCat(catId,'trabalho').length;
+ const count=spDocsAtletasCat(catId,'trabalho').length;
  const reg=estado&&estado.registro;
  const referencia=trabalhoFormatarDataReferenciaBR(reg?.data_referencia);
- const status=reg?`<button type="button" class="td-status ok td-status-link" onclick="abrirTrabalhoAtual('${catId}')" title="Abrir PDF atual"><strong>Atual:</strong> ${escapeHtmlJogos(reg.arquivo_nome||'PDF enviado')}<br><small>${reg.atualizado_em?new Date(reg.atualizado_em).toLocaleString('pt-BR'):''}${referencia?` • Dia: ${referencia}`:''} • Extras: <span data-ae-extra-count>${aeExtrasCat(catId,'trabalho').length}</span></small></button>`:`<div class="td-status">Nenhum trabalho enviado.</div>`;
+ const status=reg?`<button type="button" class="td-status ok td-status-link" onclick="abrirTrabalhoAtual('${catId}')" title="Abrir PDF atual"><strong>Atual:</strong> ${escapeHtmlJogos(reg.arquivo_nome||'PDF enviado')}<br><small>${reg.atualizado_em?new Date(reg.atualizado_em).toLocaleString('pt-BR'):''}${referencia?` • Dia: ${referencia}`:''} • Extras: <span data-ae-extra-count>${spDocsExtrasCat(catId,'trabalho').length}</span></small></button>`:`<div class="td-status">Nenhum trabalho enviado.</div>`;
  return `<section class="td-cat-panel" data-cat="${catId}"><h3>${cat.label}</h3><div class="td-anos">Padrão: ${cat.anos.join(', ')}</div>${status}<label class="td-file-label">PDF do trabalho<input type="file" accept="application/pdf,.pdf" onchange="selecionarArquivoTrabalhoDiario('${catId}',this)"></label><div class="td-file-name" id="td-file-${catId}">Nenhum arquivo selecionado</div><div class="td-actions"><span class="ae-recipient-count">Destinatários <b id="td-count-${catId}">${count}</b></span><button type="button" class="enviar" onclick="enviarTrabalhoDiario('${catId}')"><i class="fa-solid fa-upload"></i> Enviar/Substituir</button>${reg?`<button type="button" class="relatorio-visualizacao-btn" onclick="abrirRelatorioVisualizacaoDocumento('trabalho_diario','${catId}')"><i class="fa-solid fa-eye"></i> Relatório de visualização</button><button type="button" class="excluir-trabalho" onclick="excluirTrabalhoAtual('${catId}')"><i class="fa-solid fa-trash"></i> Excluir trabalho atual</button>`:''}<button type="button" onclick="ctAbrirDiario('${catId}')">Inserir atividades diárias</button><button type="button" onclick="ctAbrirRelatorio('${catId}')">Relatório de trabalhos</button></div>${renderTrabalhoExtrasHTML(catId)}</section>`;
 }
 function abrirTrabalhoAtual(catId){
@@ -4129,9 +4735,8 @@ async function excluirTrabalhoAtual(catId){
  const btn=document.querySelector(`.td-cat-panel[data-cat="${catId}"] .excluir-trabalho`);
  if(btn){btn.disabled=true;btn.textContent='Excluindo...';}
  try{
+  await spDocsExcluirSeguro('trabalhos_diarios',reg,catId);
   await removerArquivoAntigoTrabalho(catId);
-  const {error}=await _supabase.from('trabalhos_diarios').delete().eq('categoria_id',catId);
-  if(error)throw error;
   estado.registro=null;
   estado.file=null;
   alert('Trabalho atual excluído com sucesso.');
@@ -4148,8 +4753,8 @@ function abrirSelecionarAtletasTrabalho(){openAtletasExtras();}
 function closeSelecionarAtletasTrabalho(){const m=document.getElementById('trabalho-atletas-modal');if(m)m.style.display='none';}
 function renderSelecionarAtletasTrabalho(){openAtletasExtras();}
 function toggleAtletaTrabalho(){openAtletasExtras();}
-function atualizarContadorTrabalho(catId){const el=document.getElementById('td-count-'+catId);if(el)el.textContent=aeAtletasCat(catId,'trabalho').length;}
-function destinatariosTrabalho(catId){return aeExtrasCat(catId,'trabalho').map(a=>({nomeCompleto:a.id.nomeCompleto,nascimento:a.id.nascimento,ano:a.id.ano}));}
+function atualizarContadorTrabalho(catId){const el=document.getElementById('td-count-'+catId);if(el)el.textContent=spDocsAtletasCat(catId,'trabalho').length;}
+function destinatariosTrabalho(catId){return spDocsExtrasCat(catId,'trabalho').map(a=>({nomeCompleto:a.id.nomeCompleto,nascimento:a.id.nascimento,ano:a.id.ano}));}
 async function removerArquivoAntigoTrabalho(catId){
  const reg=trabalhoDiarioEstado[catId]&&trabalhoDiarioEstado[catId].registro;
  if(reg&&reg.storage_path){try{await _supabase.storage.from(TRABALHOS_DIARIOS_BUCKET).remove([reg.storage_path]);}catch(e){console.warn('Não foi possível remover PDF antigo:',e);}}
@@ -4158,12 +4763,12 @@ async function notificarPortalDocumentoPush(opts){
  try{
   await AE.load(true);
   const modulo=opts.tipo==='planejamento'?'planejamento':'trabalho';
-  const cat=opts.categoriaId||Object.keys(AE.categorias).find(c=>AE.categorias[c].label===opts.categoriaLabel);
+  const cat=opts.categoriaId||Object.keys(spDocsCategorias2027()).find(c=>spDocsCategorias2027()[c].label===opts.categoriaLabel);
   if(!cat)return 0;
   const {data,error}=await _supabase.from('portal_push_tokens').select('token,nome_completo,nascimento,ano,atualizado_em');if(error)throw error;
   const latest=new Map();(data||[]).forEach(t=>{if(t.token&&(!latest.has(t.token)||String(t.atualizado_em||'')>=String(latest.get(t.token).atualizado_em||'')))latest.set(t.token,t);});
   const all=trabalhoTodosAtletas();
-  const tokens=[...latest.values()].filter(t=>{const a=all.find(a=>AE.key(a.id)===AE.key(t));return a&&AE.categoria(a.id,modulo)===cat;}).map(t=>t.token);
+  const tokens=[...latest.values()].filter(t=>{const a=all.find(a=>AE.key(a.id)===AE.key(t));return a&&spCategoriaAno2027(AE.ano(a.id,modulo))===cat;}).map(t=>t.token);
   if(!tokens.length)return 0;
   const {error:err}=await _supabase.functions.invoke('notify-portal-doc',{body:{tokens,title:modulo==='trabalho'?'Trabalho diário':'Planejamento semanal',body:(opts.categoriaLabel||'')+' — Novo documento no Portal.'}});if(err)throw err;return tokens.length;
  }catch(e){console.warn('Notificação não enviada:',e);return 0;}
@@ -4171,29 +4776,29 @@ async function notificarPortalDocumentoPush(opts){
 async function enviarTrabalhoDiario(catId){
  if(!await aeExigir())return;
  inicializarEstadoTrabalhoDiario();
- const cat=categoriasTrabalhoDiarioConfig()[catId];const estado=trabalhoDiarioEstado[catId];
+ const cat=spDocsCategorias2027()[catId];const estado=trabalhoDiarioEstado[catId];
  if(!estado.file)return alert('Selecione um PDF para enviar.');
  if(estado.file.type && estado.file.type!=='application/pdf' && !estado.file.name.toLowerCase().endsWith('.pdf'))return alert('Envie apenas arquivo PDF.');
  const atletas=destinatariosTrabalho(catId);
- if(!aeAtletasCat(catId,'trabalho').length)return alert('Nenhum atleta selecionado para este trabalho.');
+ if(!spDocsAtletasCat(catId,'trabalho').length)return alert('Nenhum atleta selecionado para este trabalho.');
  const btn=document.querySelector(`.td-cat-panel[data-cat="${catId}"] .enviar`);if(btn){btn.disabled=true;btn.textContent='Enviando...';}
  try{
-  await removerArquivoAntigoTrabalho(catId);
+  const registroExistente=await spDocsConferirAntes('trabalhos_diarios',catId);
   const safeName=estado.file.name.normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9_.-]+/gi,'_');
   const path=`${catId}/${Date.now()}_${safeName}`;
-  const up=await _supabase.storage.from(TRABALHOS_DIARIOS_BUCKET).upload(path,estado.file,{upsert:true,contentType:'application/pdf'});
+  const up=await _supabase.storage.from(TRABALHOS_DIARIOS_BUCKET).upload(path,estado.file,{upsert:false,contentType:'application/pdf'});
   if(up.error)throw up.error;
   const {data:pub}= _supabase.storage.from(TRABALHOS_DIARIOS_BUCKET).getPublicUrl(path);
-  const agora=new Date();
+  const anterior=registroExistente?.atualizado_em?Date.parse(registroExistente.atualizado_em):0;
+  const agora=new Date(Math.max(Date.now(),Number.isFinite(anterior)?anterior+1:0));
   const dataReferencia=calcularDataReferenciaTrabalhoDiario(agora);
-  const payload={categoria_id:catId,categoria_label:cat.label,anos_padrao:cat.anos,arquivo_nome:estado.file.name,storage_path:path,public_url:pub&&pub.publicUrl?pub.publicUrl:'',atletas,data_referencia:dataReferencia,atualizado_em:agora.toISOString()};
-  const res=await _supabase.from('trabalhos_diarios').upsert(payload,{onConflict:'categoria_id'});
-  if(res.error)throw res.error;
+  const payload={categoria_id:spDocsChaveBanco(catId),categoria_label:cat.label,anos_padrao:cat.anos,arquivo_nome:estado.file.name,storage_path:path,public_url:pub&&pub.publicUrl?pub.publicUrl:'',atletas,data_referencia:dataReferencia,atualizado_em:agora.toISOString()};
+  await spDocsGravarSeguro('trabalhos_diarios',payload,registroExistente);
   estado.registro=payload;estado.file=null;
   const nPush=await notificarPortalDocumentoPush({tipo:'trabalho',categoriaId:catId,categoriaLabel:cat.label,anosPadrao:cat.anos,extras:atletas});
   alert('Trabalho enviado para '+cat.label+' com sucesso.'+(nPush?(' Notificação enviada para '+nPush+' aparelho(s).'):' (nenhum app registrado nesta categoria ainda)'));
   openTrabalhoDiarioModal();
- }catch(e){console.error(e);alert('Erro ao enviar trabalho. Verifique tabela/bucket no Supabase.');}
+ }catch(e){console.error(e);alert('Não foi possível enviar o trabalho. O documento anterior foi preservado; verifique a conexão e se existe documento antigo nesta categoria.');}
  finally{if(btn){btn.disabled=false;btn.innerHTML='<i class="fa-solid fa-upload"></i> Enviar/Substituir';}}
 }
 
@@ -4204,7 +4809,7 @@ const PLANEJAMENTOS_SEMANAIS_BUCKET = 'planejamentos-semanais';
 let planejamentoSemanalEstado = {};
 let planejamentoSemanalAtletasModal = { categoriaId: null, filtroAno: 'todos', busca: '' };
 function inicializarEstadoPlanejamentoSemanal(){
- const cats=categoriasTrabalhoDiarioConfig();
+ const cats=spDocsCategorias2027();
  Object.keys(cats).forEach(id=>{
   if(!planejamentoSemanalEstado[id]){
    const padrao=trabalhoAtletasPorAnos(cats[id].anos).map(a=>trabalhoChaveAtleta(a.id));
@@ -4217,9 +4822,11 @@ async function carregarPlanejamentosSemanaisAtuais(){
  try{
   const {data,error}=await _supabase.from('planejamentos_semanais').select('*');
   if(error){console.warn('Tabela planejamentos_semanais não carregada:',error.message);return;}
+  for(const k of Object.keys(planejamentoSemanalEstado))planejamentoSemanalEstado[k].registro=null;
   for(const r of (data||[])){
-   if(!planejamentoSemanalEstado[r.categoria_id]) continue;
-   planejamentoSemanalEstado[r.categoria_id].registro=r;
+   const categoria=Object.keys(spDocsCategorias2027()).find(c=>spDocsProprio2027(r,c));
+   if(!categoria||!planejamentoSemanalEstado[categoria])continue;
+   planejamentoSemanalEstado[categoria].registro=r;
    aplicarExtrasSalvosPlanejamento(r.categoria_id, r.atletas || []);
   }
  }catch(e){console.warn('Erro ao carregar planejamentos semanais:',e);}
@@ -4230,21 +4837,21 @@ async function openPlanejamentoSemanalModal(){
  await carregarPlanejamentosSemanaisAtuais();
  let m=document.getElementById('planejamento-semanal-modal');
  if(!m){m=document.createElement('div');m.id='planejamento-semanal-modal';m.className='trabalho-diario-overlay';document.body.appendChild(m);m.addEventListener('click',e=>{if(e.target===m)closePlanejamentoSemanalModal();});}
- const cats=categoriasTrabalhoDiarioConfig();
- m.innerHTML=`<div class="trabalho-diario-card planejamento-semanal-card"><button class="trabalho-diario-close" onclick="closePlanejamentoSemanalModal()">×</button><h2>Planejamento Semanal</h2><p class="trabalho-diario-sub">Envie o PDF do planejamento semanal por categoria. Cada novo envio substitui o planejamento anterior da categoria.</p><div class="trabalho-diario-grid">${Object.keys(cats).map(id=>renderPlanejamentoSemanalCategoriaHTML(id)).join('')}</div></div>`;
+ const cats=spDocsCategorias2027();
+ m.innerHTML=`<div class="trabalho-diario-card planejamento-semanal-card"><button class="trabalho-diario-close" onclick="closePlanejamentoSemanalModal()">×</button><h2>Planejamento Semanal</h2><p class="trabalho-diario-sub">Envie o PDF do planejamento semanal por categoria. Cada envio substitui o documento atual de 2027. O Portal ainda precisa ser adequado às novas categorias.</p><div class="trabalho-diario-grid">${Object.keys(cats).map(id=>renderPlanejamentoSemanalCategoriaHTML(id)).join('')}</div></div>`;
  m.style.display='flex';
 }
 function closePlanejamentoSemanalModal(){const m=document.getElementById('planejamento-semanal-modal');if(m)m.style.display='none';}
-function planejamentoExtrasSelecionados(catId){return aeExtrasCat(catId,'planejamento');}
-function renderPlanejamentoExtrasHTML(catId){const list=aeExtrasCat(catId,'planejamento');return '<div class="td-extras">'+list.map(a=>'<span>+ '+aeEsc(a.id.apelido||a.id.nomeCompleto)+' — '+aeEsc(a.id.ano)+'</span>').join('')+aeTextoCentral()+'</div>';}
+function planejamentoExtrasSelecionados(catId){return spDocsExtrasCat(catId,'planejamento');}
+function renderPlanejamentoExtrasHTML(catId){const list=spDocsExtrasCat(catId,'planejamento');return '<div class="td-extras">'+list.map(a=>'<span>+ '+aeEsc(a.id.apelido||a.id.nomeCompleto)+' — '+aeEsc(a.id.ano)+'</span>').join('')+aeTextoCentral()+'</div>';}
 function removerExtraPlanejamento(){openAtletasExtras();}
 function renderPlanejamentoSemanalCategoriaHTML(catId){
- const cat=categoriasTrabalhoDiarioConfig()[catId];
+ const cat=spDocsCategorias2027()[catId];
  const estado=planejamentoSemanalEstado[catId];
- const count=aeAtletasCat(catId,'planejamento').length;
+ const count=spDocsAtletasCat(catId,'planejamento').length;
  const reg=estado&&estado.registro;
  const referencia=trabalhoFormatarDataReferenciaBR(reg?.data_referencia);
- const status=reg?`<button type="button" class="td-status ok td-status-link" onclick="abrirPlanejamentoAtual('${catId}')" title="Abrir PDF atual"><strong>Atual:</strong> ${escapeHtmlJogos(reg.arquivo_nome||'PDF enviado')}<br><small>${reg.atualizado_em?new Date(reg.atualizado_em).toLocaleString('pt-BR'):''}${referencia?` • Semana: ${referencia}`:''} • Extras: <span data-ae-extra-count>${aeExtrasCat(catId,'planejamento').length}</span></small></button>`:`<div class="td-status">Nenhum planejamento enviado.</div>`;
+ const status=reg?`<button type="button" class="td-status ok td-status-link" onclick="abrirPlanejamentoAtual('${catId}')" title="Abrir PDF atual"><strong>Atual:</strong> ${escapeHtmlJogos(reg.arquivo_nome||'PDF enviado')}<br><small>${reg.atualizado_em?new Date(reg.atualizado_em).toLocaleString('pt-BR'):''}${referencia?` • Semana: ${referencia}`:''} • Extras: <span data-ae-extra-count>${spDocsExtrasCat(catId,'planejamento').length}</span></small></button>`:`<div class="td-status">Nenhum planejamento enviado.</div>`;
  return `<section class="td-cat-panel" data-cat="${catId}"><h3>${cat.label}</h3><div class="td-anos">Padrão: ${cat.anos.join(', ')}</div>${status}<label class="td-file-label">PDF do planejamento<input type="file" accept="application/pdf,.pdf" onchange="selecionarArquivoPlanejamento('${catId}',this)"></label><div class="td-file-name" id="ps-file-${catId}">Nenhum arquivo selecionado</div><div class="td-actions"><span class="ae-recipient-count">Destinatários <b id="ps-count-${catId}">${count}</b></span><button type="button" class="enviar" onclick="enviarPlanejamentoSemanal('${catId}')"><i class="fa-solid fa-upload"></i> Enviar/Substituir</button>${reg?`<button type="button" class="relatorio-visualizacao-btn" onclick="abrirRelatorioVisualizacaoDocumento('planejamento_semanal','${catId}')"><i class="fa-solid fa-eye"></i> Relatório de visualização</button><button type="button" class="excluir-trabalho" onclick="excluirPlanejamentoAtual('${catId}')"><i class="fa-solid fa-trash"></i> Excluir planejamento atual</button>`:''}</div>${renderPlanejamentoExtrasHTML(catId)}</section>`;
 }
 function selecionarArquivoPlanejamento(catId,input){inicializarEstadoPlanejamentoSemanal();const file=input.files&&input.files[0];planejamentoSemanalEstado[catId].file=file||null;const el=document.getElementById('ps-file-'+catId);if(el)el.textContent=file?file.name:'Nenhum arquivo selecionado';}
@@ -4252,8 +4859,8 @@ function abrirSelecionarAtletasPlanejamento(){openAtletasExtras();}
 function closeSelecionarAtletasPlanejamento(){const m=document.getElementById('planejamento-atletas-modal');if(m)m.style.display='none';}
 function renderSelecionarAtletasPlanejamento(){openAtletasExtras();}
 function toggleAtletaPlanejamento(){openAtletasExtras();}
-function atualizarContadorPlanejamento(catId){const el=document.getElementById('ps-count-'+catId);if(el)el.textContent=aeAtletasCat(catId,'planejamento').length;}
-function destinatariosPlanejamento(catId){return aeExtrasCat(catId,'planejamento').map(a=>({nomeCompleto:a.id.nomeCompleto,nascimento:a.id.nascimento,ano:a.id.ano}));}
+function atualizarContadorPlanejamento(catId){const el=document.getElementById('ps-count-'+catId);if(el)el.textContent=spDocsAtletasCat(catId,'planejamento').length;}
+function destinatariosPlanejamento(catId){return spDocsExtrasCat(catId,'planejamento').map(a=>({nomeCompleto:a.id.nomeCompleto,nascimento:a.id.nascimento,ano:a.id.ano}));}
 async function removerArquivoAntigoPlanejamento(catId){
  const reg=planejamentoSemanalEstado[catId]&&planejamentoSemanalEstado[catId].registro;
  if(reg&&reg.storage_path){try{await _supabase.storage.from(PLANEJAMENTOS_SEMANAIS_BUCKET).remove([reg.storage_path]);}catch(e){console.warn('Não foi possível remover PDF antigo:',e);}}
@@ -4272,9 +4879,8 @@ async function excluirPlanejamentoAtual(catId){
  if(!confirm('Excluir o planejamento atual de '+(reg.categoria_label||catId)+'?'))return;
  const btn=document.querySelector(`.td-cat-panel[data-cat="${catId}"] .excluir-trabalho`);if(btn){btn.disabled=true;btn.textContent='Excluindo...';}
  try{
+  await spDocsExcluirSeguro('planejamentos_semanais',reg,catId);
   await removerArquivoAntigoPlanejamento(catId);
-  const {error}=await _supabase.from('planejamentos_semanais').delete().eq('categoria_id',catId);
-  if(error)throw error;
   estado.registro=null;estado.file=null;
   alert('Planejamento atual excluído com sucesso.');
   openPlanejamentoSemanalModal();
@@ -4284,29 +4890,29 @@ async function excluirPlanejamentoAtual(catId){
 async function enviarPlanejamentoSemanal(catId){
  if(!await aeExigir())return;
  inicializarEstadoPlanejamentoSemanal();
- const cat=categoriasTrabalhoDiarioConfig()[catId];const estado=planejamentoSemanalEstado[catId];
+ const cat=spDocsCategorias2027()[catId];const estado=planejamentoSemanalEstado[catId];
  if(!estado.file)return alert('Selecione um PDF para enviar.');
  if(estado.file.type && estado.file.type!=='application/pdf' && !estado.file.name.toLowerCase().endsWith('.pdf'))return alert('Envie apenas arquivo PDF.');
  const atletas=destinatariosPlanejamento(catId);
- if(!aeAtletasCat(catId,'planejamento').length)return alert('Nenhum atleta selecionado para este planejamento.');
+ if(!spDocsAtletasCat(catId,'planejamento').length)return alert('Nenhum atleta selecionado para este planejamento.');
  const btn=document.querySelector(`#planejamento-semanal-modal .td-cat-panel[data-cat="${catId}"] .enviar`);if(btn){btn.disabled=true;btn.textContent='Enviando...';}
  try{
-  await removerArquivoAntigoPlanejamento(catId);
+  const registroExistente=await spDocsConferirAntes('planejamentos_semanais',catId);
   const safeName=estado.file.name.normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9_.-]+/gi,'_');
   const path=`${catId}/${Date.now()}_${safeName}`;
-  const up=await _supabase.storage.from(PLANEJAMENTOS_SEMANAIS_BUCKET).upload(path,estado.file,{upsert:true,contentType:'application/pdf'});
+  const up=await _supabase.storage.from(PLANEJAMENTOS_SEMANAIS_BUCKET).upload(path,estado.file,{upsert:false,contentType:'application/pdf'});
   if(up.error)throw up.error;
   const {data:pub}= _supabase.storage.from(PLANEJAMENTOS_SEMANAIS_BUCKET).getPublicUrl(path);
-  const agora=new Date();
+  const anterior=registroExistente?.atualizado_em?Date.parse(registroExistente.atualizado_em):0;
+  const agora=new Date(Math.max(Date.now(),Number.isFinite(anterior)?anterior+1:0));
   const dataReferencia=calcularDataReferenciaPlanejamentoSemanal(agora);
-  const payload={categoria_id:catId,categoria_label:cat.label,anos_padrao:cat.anos,arquivo_nome:estado.file.name,storage_path:path,public_url:pub&&pub.publicUrl?pub.publicUrl:'',atletas,data_referencia:dataReferencia,atualizado_em:agora.toISOString()};
-  const res=await _supabase.from('planejamentos_semanais').upsert(payload,{onConflict:'categoria_id'});
-  if(res.error)throw res.error;
+  const payload={categoria_id:spDocsChaveBanco(catId),categoria_label:cat.label,anos_padrao:cat.anos,arquivo_nome:estado.file.name,storage_path:path,public_url:pub&&pub.publicUrl?pub.publicUrl:'',atletas,data_referencia:dataReferencia,atualizado_em:agora.toISOString()};
+  await spDocsGravarSeguro('planejamentos_semanais',payload,registroExistente);
   estado.registro=payload;estado.file=null;
   const nPush=await notificarPortalDocumentoPush({tipo:'planejamento',categoriaId:catId,categoriaLabel:cat.label,anosPadrao:cat.anos,extras:atletas});
   alert('Planejamento enviado para '+cat.label+' com sucesso.'+(nPush?(' Notificação enviada para '+nPush+' aparelho(s).'):' (nenhum app registrado nesta categoria ainda)'));
   openPlanejamentoSemanalModal();
- }catch(e){console.error(e);alert('Erro ao enviar planejamento. Verifique tabela/bucket no Supabase.');}
+ }catch(e){console.error(e);alert('Não foi possível enviar o planejamento. O documento anterior foi preservado; verifique a conexão e se existe documento antigo nesta categoria.');}
  finally{if(btn){btn.disabled=false;btn.innerHTML='<i class="fa-solid fa-upload"></i> Enviar/Substituir';}}
 }
 
@@ -4328,7 +4934,7 @@ function rvDiasUteisMes(base){const d=new Date(base.getFullYear(),base.getMonth(
 function rvSemanasMes(base){const semanas=[];let d=new Date(base.getFullYear(),base.getMonth(),1);while(d.getMonth()===base.getMonth()){const ini=rvInicioSemana(d);const iso=rvISO(ini);if(!semanas.some(s=>s.iso===iso))semanas.push({iso,date:new Date(ini)});d.setDate(d.getDate()+7);}return semanas;}
 function rvChaveDocumento(reg){return String(reg?.storage_path||reg?.public_url||reg?.arquivo_nome||'');}
 function rvAccessDate(tipo,a){const dataBase=a?.data_documento||a?.data_referencia||a?.primeiro_acesso_em||a?.ultimo_acesso_em;return tipo==='planejamento_semanal'?rvISO(rvInicioSemana(rvParseDate(dataBase))):String(dataBase||'').slice(0,10);}
-function rvDestinatarios(reg,tipo){const mod=tipo==='planejamento_semanal'?'planejamento':'trabalho';return aeAtletasCat(reg?.categoria_id,mod).sort((a,b)=>a.id.apelido.localeCompare(b.id.apelido,'pt-BR'));}
+function rvDestinatarios(reg,tipo){const mod=tipo==='planejamento_semanal'?'planejamento':'trabalho';return spDocsAtletasCat(relatorioVisualizacaoState.catId,mod).sort((a,b)=>a.id.apelido.localeCompare(b.id.apelido,'pt-BR'));}
 function rvGerarDocumentos(tipo,modo,reg){
  const base=rvParseDate(rvDataDocumento(reg));
  if(tipo==='planejamento_semanal'){
@@ -4380,7 +4986,7 @@ function rvRenderListaVisualizacao(tipo,doc,atletas,acessosRows){
 }
 async function abrirRelatorioVisualizacaoDocumento(tipo,catId){
  const cfg=rvConfigTipo(tipo);let reg=cfg.estado?.[catId]?.registro;
- if(!reg){const {data}=await _supabase.from(cfg.tabela).select('*').eq('categoria_id',catId).maybeSingle();reg=data;}
+ if(!reg){const {data}=await _supabase.from(cfg.tabela).select('*').eq('categoria_id',spDocsChaveBanco(catId)).maybeSingle();reg=spDocsProprio2027(data,catId)?data:null;}
  if(!reg)return alert('Nenhum documento atual encontrado para esta categoria.');
  relatorioVisualizacaoState={tipo,catId,modo:tipo==='planejamento_semanal'?'semana':'dia',registro:reg};
  await renderRelatorioVisualizacaoDocumento();
@@ -4388,8 +4994,8 @@ async function abrirRelatorioVisualizacaoDocumento(tipo,catId){
 async function renderRelatorioVisualizacaoDocumento(){
  if(!await aeExigir())return;
  const {tipo,catId,modo,registro}=relatorioVisualizacaoState;
- const cfg=rvConfigTipo(tipo);const cat=categoriasTrabalhoDiarioConfig()[catId]||{label:registro?.categoria_label||catId};
- const {data:acessos,error}=await _supabase.from('portal_documentos_acessos').select('*').eq('tipo',tipo).eq('categoria_id',catId);
+ const cfg=rvConfigTipo(tipo);const cat=spDocsCategorias2027()[catId]||{label:registro?.categoria_label||catId};
+ const {data:acessos,error}=await _supabase.from('portal_documentos_acessos').select('*').eq('tipo',tipo).eq('categoria_id',spDocsChaveBanco(catId));
  if(error){console.error(error);alert('Erro ao carregar relatório de visualização.');return;}
  const atletas=rvDestinatarios(registro,tipo);const docs=rvGerarDocumentos(tipo,modo,registro);
  const listaUnica=(tipo==='trabalho_diario'&&modo==='dia')||(tipo==='planejamento_semanal'&&modo==='semana');
@@ -4744,13 +5350,14 @@ async function limparRespostaPreparacaoFisica(){
 
 /* === CALENDÁRIO DE TREINOS + CONFIGURAÇÃO DE JOGO POR DATA/CATEGORIA === */
 const CAL_TREINO_CATS=[{id:'sub11',label:'Sub 11'},{id:'sub12',label:'Sub 12'},{id:'sub13',label:'Sub 13'},{id:'sub16',label:'Sub 16'}];
+const CAL_TREINO_CATS_2027=[{id:'sub15',label:'Sub 15'},{id:'sub13',label:'Sub 13'},{id:'sub12',label:'Sub 12'}];
 const CAL_JOGO_TABELA='portal_jogos_calendario';
 let calTreinoState={ano:0,mes:0,sel:'',lista:[],jogos:[],carregando:false,ready:false,gameReady:false,error:'',jogoError:'',salvando:false,request:0};
 let calJogoEditorState=null;
 
 function calTreinoISO(d){return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;}
 function calTreinoParse(iso){const m=String(iso||'').match(/^(\d{4})-(\d{2})-(\d{2})/);return m?new Date(+m[1],+m[2]-1,+m[3]):new Date();}
-function calTreinoPadrao(cat,d){const dia=d.getDay();if(!CAL_TREINO_CATS.some(c=>c.id===cat))return false;return cat==='sub11'?[1,3,5].includes(dia):[1,2,3,4,5].includes(dia);}
+function calTreinoPadrao(cat,d){const iso=calTreinoISO(d);return cal2027Data(iso)&&spDataTreinoPadrao2027(iso,cat);}
 function calTreinoExcecao(iso,cat){return (calTreinoState.lista||[]).find(r=>String(r.data).slice(0,10)===iso&&r.categoria===cat);}
 function calTreinoJogo(iso,cat){return (calTreinoState.jogos||[]).find(r=>String(r.data).slice(0,10)===iso&&r.categoria===cat)||null;}
 function calTreinoJogoAtivo(iso,cat){return calTreinoJogo(iso,cat)?.jogo_liberado===true;}
@@ -4768,7 +5375,7 @@ function calJogoListaTodosCT(){
   const vinculo=AE.vinculo(id),aparicoes=[{ano:String(id.ano||''),tipo:'Ano de origem'}];
   if(vinculo?.calendario===true&&String(vinculo.ano_destino||'')&&String(vinculo.ano_destino)!==String(id.ano||''))aparicoes.push({ano:String(vinculo.ano_destino),tipo:'Representando'});
   for(const ap of aparicoes){
-   const categoria=AE.categoriaAno(ap.ano),k=key+'||'+ap.ano+'||'+ap.tipo;if(seen.has(k))continue;seen.add(k);
+   const categoria=spCategoriaAno2027(ap.ano),k=key+'||'+ap.ano+'||'+ap.tipo;if(seen.has(k))continue;seen.add(k);
    saida.push({identityKey:key,anoExibicao:ap.ano,tipoAparicao:ap.tipo,categoria,apelido:id.apelido||id.nomeCompleto,nomeCompleto:id.nomeCompleto,nascimento:id.nascimento});
   }
  }
@@ -4777,19 +5384,19 @@ function calJogoListaTodosCT(){
 function calJogoListaElegiveis(cat){return calJogoListaTodosCT().filter(x=>x.categoria===cat);}
 function calJogoIdentidadesUnicas(aparicoes){const mapa=new Map();(aparicoes||[]).forEach(a=>{if(a?.identityKey&&!mapa.has(a.identityKey))mapa.set(a.identityKey,{nomeCompleto:a.nomeCompleto,nascimento:a.nascimento});});return mapa;}
 function calJogoAtualizarCache(cfg){
- if(!cfg)return;const iso=String(cfg.data||'').slice(0,10),cat=cfg.categoria;if(!iso||!cat)return;
+ if(!cfg)return;const iso=String(cfg.data||'').slice(0,10),cat=cfg.categoria==='sub16'?'sub15':cfg.categoria;if(!cal2027Data(iso)||!cal2027Chave(cat))return;
  const arr=(calTreinoState.jogos||[]).filter(r=>!(String(r.data).slice(0,10)===iso&&r.categoria===cat));
- arr.push({...cfg,data:iso});calTreinoState.jogos=arr;
+ arr.push({...cfg,data:iso,categoria:cat});calTreinoState.jogos=arr;
 }
 function openCalendarioTreino(){
- const hoje=new Date();calTreinoState.ano=hoje.getFullYear();calTreinoState.mes=hoje.getMonth();calTreinoState.sel=calTreinoISO(hoje);
+ const hoje=new Date(),data=hoje.getFullYear()===2027?hoje:new Date(2027,0,18);calTreinoState.ano=2027;calTreinoState.mes=data.getMonth();calTreinoState.sel=calTreinoISO(data);
  let m=document.getElementById('calendario-treino-modal');
  if(!m){m=document.createElement('div');m.id='calendario-treino-modal';m.className='cal-treino-overlay';document.body.appendChild(m);m.addEventListener('click',e=>{if(e.target===m)closeCalendarioTreino();});}
  m.style.display='flex';carregarCalendarioTreino();
 }
 function closeCalendarioTreino(){const m=document.getElementById('calendario-treino-modal');if(m)m.style.display='none';calJogoCloseEditor();}
-function calTreinoMes(delta){const d=new Date(calTreinoState.ano,calTreinoState.mes+delta,1);calTreinoState.ano=d.getFullYear();calTreinoState.mes=d.getMonth();calTreinoState.sel=calTreinoISO(d);return carregarCalendarioTreino();}
-function calTreinoSel(iso){calTreinoState.sel=iso;renderCalendarioTreino();}
+function calTreinoMes(delta){const d=new Date(calTreinoState.ano,calTreinoState.mes+delta,1);if(d.getFullYear()!==2027)return;calTreinoState.ano=d.getFullYear();calTreinoState.mes=d.getMonth();calTreinoState.sel=calTreinoISO(d);return carregarCalendarioTreino();}
+function calTreinoSel(iso){if(!cal2027Data(iso))return;calTreinoState.sel=iso;renderCalendarioTreino();}
 async function carregarCalendarioTreino(){
  const request=(calTreinoState.request||0)+1;calTreinoState.request=request;
  const ano=calTreinoState.ano,mes=calTreinoState.mes;
@@ -4803,41 +5410,30 @@ async function carregarCalendarioTreino(){
   if(excecoes.error)throw excecoes.error;
   if((excecoes.data||[]).some(r=>typeof r.psr_liberado!=='boolean'||typeof r.pse_liberado!=='boolean'))throw new Error('SQL do calendário separado ainda não instalado.');
   if(calTreinoState.request!==request)return;
-  calTreinoState.lista=excecoes.data||[];calTreinoState.ready=true;
+  calTreinoState.lista=(excecoes.data||[]).filter(r=>cal2027Data(String(r.data).slice(0,10))&&cal2027Cat(r.categoria)).map(r=>({...r,categoria:cal2027Cat(r.categoria)}));calTreinoState.ready=true;
   if(jogos.error){calTreinoState.jogos=[];calTreinoState.gameReady=false;calTreinoState.jogoError='Configuração Jogo indisponível. Execute o SQL de Jogo antes de usar este recurso.';}
   else if((jogos.data||[]).some(r=>typeof r.jogo_liberado!=='boolean')){calTreinoState.jogos=[];calTreinoState.gameReady=false;calTreinoState.jogoError='A tabela de configuração Jogo está incompleta. Confira a migração do Supabase.';}
-  else{calTreinoState.jogos=jogos.data||[];calTreinoState.gameReady=true;calTreinoState.jogoError='';}
+  else{calTreinoState.jogos=(jogos.data||[]).filter(r=>cal2027Data(String(r.data).slice(0,10))&&cal2027Cat(r.categoria)).map(r=>({...r,categoria:cal2027Cat(r.categoria)}));calTreinoState.gameReady=true;calTreinoState.jogoError='';}
  }catch(e){if(calTreinoState.request!==request)return;console.warn(e);calTreinoState.lista=[];calTreinoState.jogos=[];calTreinoState.ready=false;calTreinoState.gameReady=false;calTreinoState.error='Não foi possível carregar PSR/PSE. Confira a conexão e o SQL do calendário.';}
  finally{if(calTreinoState.request===request){calTreinoState.carregando=false;renderCalendarioTreino();}}
-}
-async function calTreinoToggle(cat,tipo,on){
- if(!calTreinoState.ready||calTreinoState.carregando||calTreinoState.salvando)return;
- if(!CAL_TREINO_CATS.some(c=>c.id===cat)||!['psr','pse'].includes(tipo))return;
- const iso=calTreinoState.sel,ano=calTreinoState.ano,mes=calTreinoState.mes;calTreinoState.salvando=true;calTreinoState.error='';renderCalendarioTreino();
- try{
-  const {data,error}=await _supabase.rpc('cal_questionario_definir',{p_data:iso,p_categoria:cat,p_tipo:tipo,p_liberado:!!on});
-  if(error)throw error;if(!data||typeof data.psr_liberado!=='boolean'||typeof data.pse_liberado!=='boolean')throw new Error('Resposta inválida ao salvar calendário.');
-  if(calTreinoState.ano===ano&&calTreinoState.mes===mes){const rest=calTreinoState.lista.filter(r=>!(String(r.data).slice(0,10)===iso&&r.categoria===cat));if(data.excecao)rest.push({data:iso,categoria:cat,psr_liberado:data.psr_liberado,pse_liberado:data.pse_liberado});calTreinoState.lista=rest;}
- }catch(e){console.warn(e);calTreinoState.error='Não foi possível salvar a alteração. Atualize o calendário e tente novamente.';}
- finally{calTreinoState.salvando=false;renderCalendarioTreino();}
 }
 function calTreinoCapturarScroll(){const card=document.querySelector('#calendario-treino-modal .cal-treino-card');return card?{top:card.scrollTop,left:card.scrollLeft}:null;}
 function calTreinoRestaurarScroll(pos){if(!pos)return;const card=document.querySelector('#calendario-treino-modal .cal-treino-card');if(card){card.scrollTop=pos.top;card.scrollLeft=pos.left;}}
 async function calTreinoToggleJogo(cat,on){
  if(!calTreinoState.gameReady||calTreinoState.carregando||calTreinoState.salvando)return;
- if(!CAL_TREINO_CATS.some(c=>c.id===cat))return;
- const iso=calTreinoState.sel,ano=calTreinoState.ano,mes=calTreinoState.mes,existente=calTreinoJogo(iso,cat),padrao=calJogoHorariosPadrao(cat),scroll=calTreinoCapturarScroll();
+ if(!CAL_TREINO_CATS_2027.some(c=>c.id===cat))return;
+ const iso=calTreinoState.sel,ano=calTreinoState.ano,mes=calTreinoState.mes,existente=calTreinoJogo(iso,cat),padrao=calJogoHorariosPadrao(cat),scroll=calTreinoCapturarScroll();if(!cal2027Data(iso))return;
  calTreinoState.salvando=true;calTreinoState.jogoError='';renderCalendarioTreino();calTreinoRestaurarScroll(scroll);
  try{
   let query;
   if(on){
    const times={pre_jogo_abre:calJogoHHMM(existente?.pre_jogo_abre)||padrao.pre_jogo_abre,pre_jogo_fecha:calJogoHHMM(existente?.pre_jogo_fecha)||padrao.pre_jogo_fecha,pos_jogo_abre:calJogoHHMM(existente?.pos_jogo_abre)||padrao.pos_jogo_abre,pos_jogo_fecha:calJogoHHMM(existente?.pos_jogo_fecha)||padrao.pos_jogo_fecha};
    if(!calJogoHorariosValidos(times)){Object.assign(times,padrao);}
-   const payload={data:iso,categoria:cat,jogo_liberado:true,...times,convocacao_importada:existente?.convocacao_importada===true,treino_nao_convocados:existente?.treino_nao_convocados===true,atualizado_em:new Date().toISOString()};
-   query=existente?_supabase.from(CAL_JOGO_TABELA).update({...payload}).eq('data',iso).eq('categoria',cat).select('*').single():_supabase.from(CAL_JOGO_TABELA).insert(payload).select('*').single();
+   const payload={data:iso,categoria:cal2027Chave(cat),jogo_liberado:true,...times,convocacao_importada:existente?.convocacao_importada===true,treino_nao_convocados:existente?.treino_nao_convocados===true,atualizado_em:new Date().toISOString()};
+   query=existente?cal2027CondicionarVersao(_supabase.from(CAL_JOGO_TABELA).update({...payload}).eq('data',iso).eq('categoria',cal2027Chave(cat)),existente).select('*').maybeSingle():_supabase.from(CAL_JOGO_TABELA).insert(payload).select('*').single();
   }else{
    if(!existente)return;
-   query=_supabase.from(CAL_JOGO_TABELA).update({jogo_liberado:false,atualizado_em:new Date().toISOString()}).eq('data',iso).eq('categoria',cat).select('*').single();
+   query=cal2027CondicionarVersao(_supabase.from(CAL_JOGO_TABELA).update({jogo_liberado:false,atualizado_em:new Date().toISOString()}).eq('data',iso).eq('categoria',cal2027Chave(cat)),existente).select('*').maybeSingle();
   }
   const {data,error}=await query;if(error)throw error;if(!data)throw new Error('Não houve confirmação do Supabase.');
   if(calTreinoState.ano===ano&&calTreinoState.mes===mes)calJogoAtualizarCache(data);
@@ -4849,7 +5445,7 @@ function calJogoCloseModal(id){const m=document.getElementById(id);if(m)m.style.
 function calJogoCloseEditor(){calJogoCloseModal('cal-jogo-ct-atletas-modal');calJogoCloseModal('cal-jogo-lista-salva-modal');calJogoCloseModal('cal-jogo-manual-modal');calJogoCloseModal('cal-jogo-editor-modal');calJogoEditorState=null;}
 function calJogoTimesEditor(cfg,cat){const p=calJogoHorariosPadrao(cat);return {pre_jogo_abre:calJogoHHMM(cfg?.pre_jogo_abre)||p.pre_jogo_abre,pre_jogo_fecha:calJogoHHMM(cfg?.pre_jogo_fecha)||p.pre_jogo_fecha,pos_jogo_abre:calJogoHHMM(cfg?.pos_jogo_abre)||p.pos_jogo_abre,pos_jogo_fecha:calJogoHHMM(cfg?.pos_jogo_fecha)||p.pos_jogo_fecha};}
 async function calTreinoEditarJogo(cat){
- if(!calTreinoState.gameReady||!CAL_TREINO_CATS.some(c=>c.id===cat))return;
+ if(!calTreinoState.gameReady||!CAL_TREINO_CATS_2027.some(c=>c.id===cat))return;
  const iso=calTreinoState.sel,cfg=calTreinoJogo(iso,cat);if(!cfg?.jogo_liberado)return;
  calJogoEditorState={data:iso,categoria:cat,config:{...cfg,...calJogoTimesEditor(cfg,cat)},convocados:[],rosterLoaded:cfg.convocacao_importada!==true,rosterLoading:false,rosterError:'',busy:false,error:'',notice:'',salvas:[],manualEntries:[],manualTodosEntries:[],manualAnoFiltro:'todos',manualBuscaTodos:'',manualSelected:new Set(),manualMap:new Map()};
  const m=calJogoEnsureOverlay('cal-jogo-editor-modal','cal-jogo-overlay',calJogoCloseEditor);m.style.display='flex';calJogoRenderEditor();
@@ -4857,7 +5453,7 @@ async function calTreinoEditarJogo(cat){
 }
 function calJogoRenderEditor(){
  const s=calJogoEditorState,m=document.getElementById('cal-jogo-editor-modal');if(!s||!m)return;
- const c=CAL_TREINO_CATS.find(x=>x.id===s.categoria),t=s.config;
+ const c=CAL_TREINO_CATS_2027.find(x=>x.id===s.categoria),t=s.config;
  m.innerHTML=`<div class="cal-jogo-card"><button class="cal-jogo-close" aria-label="Fechar" onclick="calJogoCloseEditor()">×</button><h2>Editar Jogo — ${calJogoEsc(c?.label||s.categoria)}</h2><p class="cal-jogo-date">${calTreinoParse(s.data).toLocaleDateString('pt-BR',{weekday:'long',day:'2-digit',month:'long',year:'numeric'})}</p><section class="cal-jogo-times"><h3>Horários dos questionários</h3><p>Para convocados, a janela Pré controla PSR/Pré e a janela Pós controla PSE/Pós. Não convocados seguem os horários normais de PSR/PSE; os valores iniciais das janelas usam os horários habituais da categoria e podem ser ajustados para este jogo.</p><div class="cal-jogo-time-grid"><label>Pré-Jogo — abre<input id="cal-jogo-pre-abre" type="time" value="${calJogoHHMM(t.pre_jogo_abre)}"></label><label>Pré-Jogo — fecha<input id="cal-jogo-pre-fecha" type="time" value="${calJogoHHMM(t.pre_jogo_fecha)}"></label><label>Pós-Jogo — abre<input id="cal-jogo-pos-abre" type="time" value="${calJogoHHMM(t.pos_jogo_abre)}"></label><label>Pós-Jogo — fecha<input id="cal-jogo-pos-fecha" type="time" value="${calJogoHHMM(t.pos_jogo_fecha)}"></label></div><small class="cal-jogo-hint">A hora de fechamento é exclusiva; Pré-Jogo precisa terminar antes ou no início de Pós-Jogo.</small></section><label class="cal-jogo-treino"><input id="cal-jogo-treino-nao-convocados" type="checkbox" ${t.treino_nao_convocados===true?'checked':''}> Não convocados terão treino (libera PSE; PSR segue liberado)</label><small class="cal-jogo-hint">Convocados: PSR/Pré na janela Pré e PSE/Pós na janela Pós. Não convocados: PSR e, se o treino estiver marcado, PSE nos horários normais; não recebem Pré/Pós.</small><div class="cal-jogo-convocacao"><h3>Convocação</h3><p id="cal-jogo-roster-status" class="cal-jogo-roster-status"></p><div class="cal-jogo-actions"><button type="button" onclick="calJogoAbrirImportacaoSalva()">Importar convocação salva</button><button type="button" onclick="calJogoAbrirSelecaoManual()" ${s.busy||s.rosterLoading||(s.config.convocacao_importada===true&&!s.rosterLoaded)?'disabled':''}>Selecionar manualmente</button></div><div id="cal-jogo-roster-view" class="cal-jogo-roster-view" role="region" aria-label="Convocados para conferência" aria-live="polite"></div></div><div id="cal-jogo-editor-msg" class="cal-jogo-msg" role="status"></div><div class="cal-jogo-footer"><button type="button" class="cal-jogo-save" onclick="calJogoSalvarConfiguracao()" ${s.busy?'disabled':''}>Salvar horários e treinos</button><button type="button" class="cal-jogo-cancel" onclick="calJogoCloseEditor()">Fechar</button></div></div>`;
  calJogoAtualizarStatusEditor();calJogoRenderListaConvocados();if(s.error)calJogoMensagemEditor(s.error,'error');else if(s.notice)calJogoMensagemEditor(s.notice,'ok');
 }
@@ -4883,7 +5479,7 @@ async function calJogoCarregarConvocados(){
  const s=calJogoEditorState;if(!s||s.rosterLoading)return;
  s.rosterLoading=true;s.rosterError='';calJogoAtualizarStatusEditor();calJogoRenderListaConvocados();
  try{
-  const {data,error}=await _supabase.rpc('portal_jogo_convocacao_listar',{p_data:s.data,p_categoria:s.categoria});if(error)throw error;
+  const {data,error}=await _supabase.rpc('portal_jogo_convocacao_listar',{p_data:s.data,p_categoria:cal2027Chave(s.categoria)});if(error)throw error;
   let r=data;if(typeof r==='string')r=JSON.parse(r);if(!r||r.convocacao_importada!==true||!Array.isArray(r.convocados))throw new Error('Resposta inválida do Supabase.');
   s.convocados=r.convocados.map(v=>({nomeCompleto:v.nome_completo||v.nomeCompleto||'',nascimento:v.nascimento||''})).filter(v=>v.nomeCompleto&&v.nascimento);
   s.rosterLoaded=true;
@@ -4891,13 +5487,13 @@ async function calJogoCarregarConvocados(){
  finally{s.rosterLoading=false;calJogoAtualizarStatusEditor();calJogoRenderListaConvocados();const b=document.querySelector('#cal-jogo-editor-modal .cal-jogo-actions button:nth-child(2)');if(b)b.disabled=s.busy||(s.config.convocacao_importada===true&&!s.rosterLoaded);}
 }
 async function calJogoSalvarConfiguracao(){
- const s=calJogoEditorState;if(!s||s.busy)return;
+ const s=calJogoEditorState;if(!s||s.busy||!cal2027Data(s.data)||!cal2027Chave(s.categoria))return;
  const valores={pre_jogo_abre:document.getElementById('cal-jogo-pre-abre')?.value||'',pre_jogo_fecha:document.getElementById('cal-jogo-pre-fecha')?.value||'',pos_jogo_abre:document.getElementById('cal-jogo-pos-abre')?.value||'',pos_jogo_fecha:document.getElementById('cal-jogo-pos-fecha')?.value||'',treino_nao_convocados:!!document.getElementById('cal-jogo-treino-nao-convocados')?.checked};
  if(!calJogoHorariosValidos(valores)){calJogoMensagemEditor('Confira os horários: cada abertura deve ser anterior ao fechamento e Pré-Jogo deve terminar até o início de Pós-Jogo.','error');return;}
  s.busy=true;s.error='';s.notice='';const btn=document.querySelector('#cal-jogo-editor-modal .cal-jogo-save');if(btn){btn.disabled=true;btn.textContent='Salvando…';}
  try{
-  const {data,error}=await _supabase.from(CAL_JOGO_TABELA).update({...valores,atualizado_em:new Date().toISOString()}).eq('data',s.data).eq('categoria',s.categoria).select('*').single();if(error)throw error;if(!data)throw new Error('Jogo não encontrado no calendário.');
-  s.config={...s.config,...data,...valores};calJogoAtualizarCache(s.config);renderCalendarioTreino();calJogoCloseEditor();
+  const {data,error}=await cal2027CondicionarVersao(_supabase.from(CAL_JOGO_TABELA).update({...valores,atualizado_em:new Date().toISOString()}).eq('data',s.data).eq('categoria',cal2027Chave(s.categoria)),s.config).select('*').maybeSingle();if(error)throw error;if(!data)throw new Error('Jogo não encontrado no calendário.');
+  s.config={...s.config,...data,...valores,categoria:s.categoria};calJogoAtualizarCache(s.config);renderCalendarioTreino();calJogoCloseEditor();
  }catch(e){console.warn(e);s.error='Não foi possível salvar os horários ou a opção de treino. Confira a conexão e tente novamente.';calJogoMensagemEditor(s.error,'error');if(btn){btn.disabled=false;btn.textContent='Salvar horários e treinos';}}
  finally{s.busy=false;if(calJogoEditorState===s){const b=document.querySelector('#cal-jogo-editor-modal .cal-jogo-save');if(b){b.disabled=false;b.textContent='Salvar horários e treinos';}const man=document.querySelector('#cal-jogo-editor-modal .cal-jogo-actions button:nth-child(2)');if(man)man.disabled=s.config.convocacao_importada===true&&!s.rosterLoaded;}}
 }
@@ -4964,7 +5560,7 @@ function calJogoRenderTodosCT(){
  const entries=s.manualTodosEntries||[],anos=[...new Set(entries.map(x=>String(x.anoExibicao||'')))].sort((a,b)=>Number(a)-Number(b));
  const opcoes=anos.map(a=>{const valor=a||'__sem_ano__';return `<option value="${calJogoEsc(valor)}" ${s.manualAnoFiltro===valor?'selected':''}>${a?calJogoEsc(a):'Ano não informado'}</option>`;}).join('');
  const grupos=[...new Set(entries.map(x=>String(x.anoExibicao||'')))].sort((a,b)=>Number(a)-Number(b));
- const conteudo=grupos.map(ano=>{const itens=entries.map((x,i)=>({x,i})).filter(y=>String(y.x.anoExibicao||'')===ano);return `<section class="cal-jogo-year-group" data-year-group="${calJogoEsc(ano)}"><h4>${ano?'Ano '+calJogoEsc(ano):'Ano não informado'}</h4>${itens.map(({x,i})=>{const cat=CAL_TREINO_CATS.find(c=>c.id===x.categoria)?.label||'Categoria não mapeada';return `<label class="cal-jogo-manual-row" data-year="${calJogoEsc(ano)}" data-search="${calJogoEsc([x.apelido,x.nomeCompleto,x.anoExibicao,x.tipoAparicao,cat].join(' ').toLocaleLowerCase('pt-BR'))}"><input type="checkbox" data-todos-ct-index="${i}" ${s.manualSelected.has(x.identityKey)?'checked':''} onchange="calJogoTodosCTToggle(${i},this.checked)"><span><strong>${calJogoEsc(x.apelido||x.nomeCompleto)}</strong><small>${calJogoEsc(x.tipoAparicao)} ${ano?calJogoEsc(ano):'sem ano'} · ${calJogoEsc(cat)}${x.apelido&&x.nomeCompleto&&x.apelido!==x.nomeCompleto?' · '+calJogoEsc(x.nomeCompleto):''}</small></span></label>`;}).join('')}</section>`;}).join('');
+ const conteudo=grupos.map(ano=>{const itens=entries.map((x,i)=>({x,i})).filter(y=>String(y.x.anoExibicao||'')===ano);return `<section class="cal-jogo-year-group" data-year-group="${calJogoEsc(ano)}"><h4>${ano?'Ano '+calJogoEsc(ano):'Ano não informado'}</h4>${itens.map(({x,i})=>{const cat=CAL_TREINO_CATS_2027.find(c=>c.id===x.categoria)?.label||'Categoria não mapeada';return `<label class="cal-jogo-manual-row" data-year="${calJogoEsc(ano)}" data-search="${calJogoEsc([x.apelido,x.nomeCompleto,x.anoExibicao,x.tipoAparicao,cat].join(' ').toLocaleLowerCase('pt-BR'))}"><input type="checkbox" data-todos-ct-index="${i}" ${s.manualSelected.has(x.identityKey)?'checked':''} onchange="calJogoTodosCTToggle(${i},this.checked)"><span><strong>${calJogoEsc(x.apelido||x.nomeCompleto)}</strong><small>${calJogoEsc(x.tipoAparicao)} ${ano?calJogoEsc(ano):'sem ano'} · ${calJogoEsc(cat)}${x.apelido&&x.nomeCompleto&&x.apelido!==x.nomeCompleto?' · '+calJogoEsc(x.nomeCompleto):''}</small></span></label>`;}).join('')}</section>`;}).join('');
  m.innerHTML=`<div class="cal-jogo-subcard cal-jogo-manual-card cal-jogo-ct-card"><button class="cal-jogo-sub-close" aria-label="Fechar" onclick="calJogoCloseModal('cal-jogo-ct-atletas-modal')">×</button><h3>+ Atletas — todo o CT</h3><p>Marque atletas de qualquer ano/categoria para incluí-los na convocação deste Jogo. As aparições do mesmo Atleta Extra ficam sincronizadas e cada identidade é gravada uma única vez.</p><div class="cal-jogo-ct-filters"><label>Filtrar por ano<select id="cal-jogo-ct-ano" onchange="calJogoFiltrarTodosCT()"><option value="todos" ${s.manualAnoFiltro==='todos'?'selected':''}>Todos os anos</option>${opcoes}</select></label><input id="cal-jogo-busca-todos-ct" class="cal-jogo-search" aria-label="Buscar atleta em todo o CT" placeholder="Buscar atleta..." value="${calJogoEsc(s.manualBuscaTodos||'')}" oninput="calJogoFiltrarTodosCT()"></div><div class="cal-jogo-manual-tools"><button type="button" onclick="calJogoTodosCTMarcarVisiveis(true)">Selecionar visíveis</button><button type="button" onclick="calJogoTodosCTMarcarVisiveis(false)">Limpar visíveis</button><strong id="cal-jogo-ct-count"></strong></div><div class="cal-jogo-manual-list cal-jogo-ct-list">${conteudo||'<p>Nenhum atleta encontrado.</p>'}</div><div class="cal-jogo-sub-actions"><button type="button" class="primary" onclick="calJogoCloseModal(\'cal-jogo-ct-atletas-modal\')">Concluir seleção</button></div></div>`;
  calJogoFiltrarTodosCT();calJogoTodosCTSync();
 }
@@ -4997,15 +5593,21 @@ async function calJogoSalvarSelecaoManual(){
  if(await calJogoImportarConvocados(lista))calJogoCloseModal('cal-jogo-manual-modal');
 }
 async function calJogoImportarConvocados(lista){
- const s=calJogoEditorState;if(!s||s.busy)return false;
+ const s=calJogoEditorState;if(!s||s.busy||!cal2027Data(s.data)||!cal2027Chave(s.categoria))return false;
+ if(s.config.convocacao_importada===true&&!s.rosterLoaded){calJogoMensagemEditor('Recarregue a convocação antes de substituir.','error');return false;}
+ if(s.config.convocacao_importada===true&&!confirm('A lista atual desta data e categoria será substituída. Continue somente se ninguém mais estiver editando esta convocação. Confirmar?'))return false;
  const unicos=new Map();(lista||[]).forEach(x=>{const k=calJogoIdentidadeKey(x);if(k&&!unicos.has(k))unicos.set(k,{nomeCompleto:x.nomeCompleto||x.nome_completo||'',nascimento:x.nascimento||''});});
  const payload=[...unicos.values()].filter(x=>x.nomeCompleto&&x.nascimento).map(x=>({nome_completo:x.nomeCompleto,nascimento:x.nascimento}));
  s.busy=true;s.error='';s.notice='Importando convocação…';calJogoAtualizarStatusEditor();calJogoMensagemEditor(s.notice);
  try{
-  const {data,error}=await _supabase.rpc('portal_jogo_convocacao_importar',{p_data:s.data,p_categoria:s.categoria,p_convocados:payload});if(error)throw error;
+  const conf=await _supabase.rpc('portal_jogo_convocacao_listar',{p_data:s.data,p_categoria:cal2027Chave(s.categoria)});if(conf.error)throw conf.error;
+  let atual=conf.data;if(typeof atual==='string')atual=JSON.parse(atual);
+  if(!atual||typeof atual.convocacao_importada!=='boolean'||!Array.isArray(atual.convocados)||atual.convocacao_importada!==(s.config.convocacao_importada===true)||(atual.convocacao_importada&&cal2027ListaAssinatura(atual.convocados)!==cal2027ListaAssinatura(s.convocados)))throw new Error('A lista mudou em outro dispositivo; feche e reabra para conferir.');
+  const {data,error}=await _supabase.rpc('portal_jogo_convocacao_importar',{p_data:s.data,p_categoria:cal2027Chave(s.categoria),p_convocados:payload});if(error)throw error;
   let r=data;if(typeof r==='string')r=JSON.parse(r);if(r?.convocacao_importada!==true)throw new Error('O Supabase não confirmou a importação.');
-  s.convocados=payload.map(x=>({nomeCompleto:x.nome_completo,nascimento:x.nascimento}));s.rosterLoaded=true;s.rosterError='';s.config={...s.config,convocacao_importada:true,atualizado_em:new Date().toISOString()};s.notice=`Convocação importada: ${payload.length} atleta(s).`;calJogoAtualizarCache(s.config);renderCalendarioTreino();calJogoMensagemEditor(s.notice,'ok');return true;
- }catch(e){console.warn('Importação da convocação do jogo:',e);s.error='Não foi possível importar a convocação. Confira o SQL e tente novamente.';s.notice='';calJogoMensagemEditor(s.error,'error');return false;}
+  s.convocados=payload.map(x=>({nomeCompleto:x.nome_completo,nascimento:x.nascimento}));s.rosterLoaded=true;s.rosterError='';s.notice=`Convocação importada: ${payload.length} atleta(s).`;
+  await carregarCalendarioTreino();if(calJogoEditorState===s)calJogoCloseEditor();alert(s.notice+' Para alterar os horários, abra novamente o jogo.');return true;
+ }catch(e){console.warn('Importação da convocação do jogo:',e);s.error='Não foi possível importar. A lista pode ter mudado em outro dispositivo ou a conexão falhou; feche e reabra para conferir.';s.notice='';calJogoMensagemEditor(s.error,'error');return false;}
  finally{s.busy=false;calJogoAtualizarStatusEditor();calJogoRenderListaConvocados();const b=document.querySelector('#cal-jogo-editor-modal .cal-jogo-actions button:nth-child(2)');if(b)b.disabled=s.config.convocacao_importada===true&&!s.rosterLoaded;const save=document.querySelector('#cal-jogo-editor-modal .cal-jogo-save');if(save)save.disabled=false;}
 }
 function renderCalendarioTreino(){
@@ -5013,21 +5615,21 @@ function renderCalendarioTreino(){
  const ano=calTreinoState.ano,mes=calTreinoState.mes,titulo=new Date(ano,mes,1).toLocaleDateString('pt-BR',{month:'long',year:'numeric'}),start=(new Date(ano,mes,1).getDay()+6)%7,days=new Date(ano,mes+1,0).getDate(),hoje=calTreinoISO(new Date()),cells=[];
  for(let i=0;i<start;i++)cells.push('<div class="cal-treino-empty"></div>');
  for(let day=1;day<=days;day++){
-  const d=new Date(ano,mes,day),iso=calTreinoISO(d),wk=[0,6].includes(d.getDay()),nPSR=CAL_TREINO_CATS.filter(c=>calTreinoTem(iso,c.id,'psr')).length,nPSE=CAL_TREINO_CATS.filter(c=>calTreinoTem(iso,c.id,'pse')).length,nJogo=CAL_TREINO_CATS.filter(c=>calTreinoJogoAtivo(iso,c.id)).length;
-  cells.push(`<button type="button" class="cal-treino-day${calTreinoState.sel===iso?' sel':''}${iso===hoje?' hoje':''}${wk?' wk':''}${calTreinoState.ready&&(nPSR||nPSE||nJogo)?' ok':''}${nJogo?' has-game':''}" data-cal-data="${iso}" onclick="calTreinoSel('${iso}')"><b>${day}</b><i>PSR ${calTreinoState.ready?nPSR+'/4':'—'}</i><i>PSE ${calTreinoState.ready?nPSE+'/4':'—'}</i><i>Jogo ${calTreinoState.gameReady?nJogo+'/4':'—'}</i></button>`);
+  const d=new Date(ano,mes,day),iso=calTreinoISO(d),wk=[0,6].includes(d.getDay()),nPSR=CAL_TREINO_CATS_2027.filter(c=>calTreinoTem(iso,c.id,'psr')).length,nPSE=CAL_TREINO_CATS_2027.filter(c=>calTreinoTem(iso,c.id,'pse')).length,nJogo=CAL_TREINO_CATS_2027.filter(c=>calTreinoJogoAtivo(iso,c.id)).length;
+  cells.push(`<button type="button" class="cal-treino-day${calTreinoState.sel===iso?' sel':''}${iso===hoje?' hoje':''}${wk?' wk':''}${calTreinoState.ready&&(nPSR||nPSE||nJogo)?' ok':''}${nJogo?' has-game':''}" data-cal-data="${iso}" onclick="calTreinoSel('${iso}')"><b>${day}</b><i>PSR ${calTreinoState.ready?nPSR+'/'+CAL_TREINO_CATS_2027.length:'—'}</i><i>PSE ${calTreinoState.ready?nPSE+'/'+CAL_TREINO_CATS_2027.length:'—'}</i><i>Jogo ${calTreinoState.gameReady?nJogo+'/'+CAL_TREINO_CATS_2027.length:'—'}</i></button>`);
  }
  const disabled=!calTreinoState.ready||calTreinoState.carregando||calTreinoState.salvando,gameDisabled=!calTreinoState.gameReady||calTreinoState.carregando||calTreinoState.salvando;
- const checks=CAL_TREINO_CATS.map(c=>{
+ const checks=CAL_TREINO_CATS_2027.map(c=>{
   const jogo=calTreinoJogoAtivo(calTreinoState.sel,c.id);
   const q=['psr','pse'].map(tipo=>{const on=calTreinoTem(calTreinoState.sel,c.id,tipo),pad=calTreinoPadrao(c.id,calTreinoParse(calTreinoState.sel));return `<label class="${on&&calTreinoState.ready?'on':''}"><input type="checkbox" data-cal-cat="${c.id}" data-cal-tipo="${tipo}" aria-label="${c.label} — ${tipo.toUpperCase()}" ${on&&calTreinoState.ready?'checked':''} ${disabled?'disabled':''} onchange="calTreinoToggle('${c.id}','${tipo}',this.checked)"><span>${tipo.toUpperCase()}</span>${calTreinoState.ready&&on!==pad?'<em>alterado</em>':''}</label>`;}).join('');
-  return `<div class="cal-questionario-row"><strong>${c.label}</strong>${q}<div class="cal-jogo-control">${jogo?`<button type="button" class="cal-jogo-edit" title="Editar configuração do Jogo" aria-label="Editar configuração do Jogo — ${c.label}" ${gameDisabled?'disabled':''} onclick="calTreinoEditarJogo('${c.id}')">✏️</button>`:''}<label class="cal-jogo-toggle${jogo?' on':''}${gameDisabled?' disabled':''}"><input type="checkbox" aria-label="${c.label} — Jogo" ${jogo?'checked':''} ${gameDisabled?'disabled':''} onchange="calTreinoToggleJogo('${c.id}',this.checked)"><span>Jogo</span></label></div></div>`;
+  return `<div class="cal-questionario-row"><strong>${c.label}${cal2027HorariosHTML(c.id)}</strong>${q}<div class="cal-jogo-control">${jogo?`<button type="button" class="cal-jogo-edit" title="Editar configuração do Jogo" aria-label="Editar configuração do Jogo — ${c.label}" ${gameDisabled?'disabled':''} onclick="calTreinoEditarJogo('${c.id}')">✏️</button>`:''}<label class="cal-jogo-toggle${jogo?' on':''}${gameDisabled?' disabled':''}"><input type="checkbox" aria-label="${c.label} — Jogo" ${jogo?'checked':''} ${gameDisabled?'disabled':''} onchange="calTreinoToggleJogo('${c.id}',this.checked)"><span>Jogo</span></label></div></div>`;
  }).join('');
- m.innerHTML=`<div class="cal-treino-card"><button class="cal-treino-close" onclick="closeCalendarioTreino()">×</button><h2>Calendário — PSR, PSE e Jogo</h2><p class="cal-treino-help">Jogo é uma configuração por data e categoria. Atletas só veem Pré/Pós depois da importação da convocação; coordenação mantém o acesso de conferência.</p><div class="cal-treino-nav"><button type="button" onclick="calTreinoMes(-1)" ${calTreinoState.salvando?'disabled':''}>‹</button><strong>${titulo}</strong><button type="button" onclick="calTreinoMes(1)" ${calTreinoState.salvando?'disabled':''}>›</button></div><div class="cal-treino-week"><span>Seg</span><span>Ter</span><span>Qua</span><span>Qui</span><span>Sex</span><span>Sáb</span><span>Dom</span></div><div class="cal-treino-grid">${cells.join('')}</div>${calTreinoState.error?'<div class="cal-treino-error" role="alert">'+calJogoEsc(calTreinoState.error)+'</div>':''}${calTreinoState.jogoError?'<div class="cal-treino-error cal-jogo-calendar-error" role="alert">'+calJogoEsc(calTreinoState.jogoError)+'</div>':''}${calTreinoState.carregando?'<p class="cal-treino-load">Carregando...</p>':''}${calTreinoState.salvando?'<p class="cal-treino-load" role="status">Salvando...</p>':''}<div class="cal-treino-dia"><h3>${calTreinoParse(calTreinoState.sel).toLocaleDateString('pt-BR',{weekday:'long',day:'2-digit',month:'2-digit',year:'numeric'})}</h3><div class="cal-questionarios">${checks}</div></div><button type="button" class="cal-treino-refresh" ${calTreinoState.salvando?'disabled':''} onclick="carregarCalendarioTreino()">Atualizar calendário</button></div>`;
+ m.innerHTML=`<div class="cal-treino-card"><button class="cal-treino-close" onclick="closeCalendarioTreino()">×</button><h2>Calendário — PSR, PSE e Jogo</h2><p class="cal-treino-help">Calendário 2027: treinos de segunda a sexta a partir de 18/01. Horários regulares acima são referências; o Portal ainda precisará ser readequado. Jogo é uma configuração por data e categoria. Atletas só veem Pré/Pós depois da importação da convocação; coordenação mantém o acesso de conferência.</p><div class="cal-treino-nav"><button type="button" onclick="calTreinoMes(-1)" ${calTreinoState.salvando?'disabled':''}>‹</button><strong>${titulo}</strong><button type="button" onclick="calTreinoMes(1)" ${calTreinoState.salvando?'disabled':''}>›</button></div><div class="cal-treino-week"><span>Seg</span><span>Ter</span><span>Qua</span><span>Qui</span><span>Sex</span><span>Sáb</span><span>Dom</span></div><div class="cal-treino-grid">${cells.join('')}</div>${calTreinoState.error?'<div class="cal-treino-error" role="alert">'+calJogoEsc(calTreinoState.error)+'</div>':''}${calTreinoState.jogoError?'<div class="cal-treino-error cal-jogo-calendar-error" role="alert">'+calJogoEsc(calTreinoState.jogoError)+'</div>':''}${calTreinoState.carregando?'<p class="cal-treino-load">Carregando...</p>':''}${calTreinoState.salvando?'<p class="cal-treino-load" role="status">Salvando...</p>':''}<div class="cal-treino-dia"><h3>${calTreinoParse(calTreinoState.sel).toLocaleDateString('pt-BR',{weekday:'long',day:'2-digit',month:'2-digit',year:'numeric'})}</h3><div class="cal-questionarios">${checks}</div></div><button type="button" class="cal-treino-refresh" ${calTreinoState.salvando?'disabled':''} onclick="carregarCalendarioTreino()">Atualizar calendário</button></div>`;
 }
 
 const MONITORAMENTO_CARGA_VIEW = 'vw_monitoramento_carga_psr_pse';
 
-let monitorCargaState = { lista: [], carregando: false, data: '', ano: 'todos', zona: 'todas', busca: '', somenteAlertas: false, regraOuro: false };
+let monitorCargaState = { referencia:'2027', categoria:'todas', lista: [], carregando: false, data: '', ano: 'todos', zona: 'todas', busca: '', somenteAlertas: false, regraOuro: false };
 
 function mcEscape(valor){return typeof escapeHtmlJogos==='function'?escapeHtmlJogos(valor):String(valor??'').replace(/[&<>"']/g,s=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#039;'}[s]));}
 function mcNorm(valor){return String(valor||'').trim().replace(/\s+/g,' ');}
@@ -5043,7 +5645,8 @@ function mcTemAlerta(row){
  return alertas.length>0 || !!row.regra_ouro_ajustar || ['amarelo','vermelho'].includes(String(row.zona_cor||'')) || ['salto','salto grande'].includes(String(row.alerta_variacao||''));
 }
 function mcDadosFiltrados(){
- let dados=[...(monitorCargaState.lista||[])];
+ let dados=[...(monitorCargaState.lista||[])].filter(r=>String(r.data||'').slice(0,4)===(monitorCargaState.referencia||'2027'));
+ if(monitorCargaState.categoria!=='todas')dados=dados.filter(r=>spCategoriaPorReferencia(mcAno(r),monitorCargaState.referencia)===monitorCargaState.categoria);
  if(monitorCargaState.data)dados=dados.filter(r=>String(r.data).slice(0,10)===monitorCargaState.data);
  if(monitorCargaState.ano!=='todos')dados=dados.filter(r=>mcAno(r)===monitorCargaState.ano);
  if(monitorCargaState.zona!=='todas')dados=dados.filter(r=>String(r.zona_cor||'sem')===monitorCargaState.zona);
@@ -5072,7 +5675,7 @@ function renderMonitoramentoCargaModal(){
  const modal=document.getElementById('monitoramento-carga-modal');if(!modal)return;
  const dados=mcDadosFiltrados();const res=mcResumo(dados);const anos=mcAnosDisponiveis();
  const datas=[...new Set((monitorCargaState.lista||[]).map(r=>String(r.data).slice(0,10)).filter(Boolean))].sort().reverse();
- const html=`<div class="mc-card"><button class="mc-close" onclick="closeMonitoramentoCargaModal()">×</button><div class="mc-head"><img src="logo.png"><div><h2>Monitoramento de Carga</h2><p>PSR × PSE • sRPE 120min • últimos 7/28 registros válidos</p></div></div><div class="mc-filtros"><label>Data <input type="date" value="${mcEscape(monitorCargaState.data)}" onchange="setMonitorCargaFiltro('data',this.value)"></label><button onclick="setMonitorCargaFiltro('data','')">Todas datas</button><select onchange="setMonitorCargaFiltro('ano',this.value)"><option value="todos">Todos os anos</option>${anos.map(a=>`<option value="${mcEscape(a)}" ${monitorCargaState.ano===a?'selected':''}>${mcEscape(a)}</option>`).join('')}</select><select onchange="setMonitorCargaFiltro('zona',this.value)"><option value="todas">Todas as zonas</option><option value="azul" ${monitorCargaState.zona==='azul'?'selected':''}>Azul - baixa</option><option value="verde" ${monitorCargaState.zona==='verde'?'selected':''}>Verde - normal</option><option value="amarelo" ${monitorCargaState.zona==='amarelo'?'selected':''}>Amarelo - atenção</option><option value="vermelho" ${monitorCargaState.zona==='vermelho'?'selected':''}>Vermelho - sobrecarga</option><option value="sem" ${monitorCargaState.zona==='sem'?'selected':''}>Histórico insuficiente</option></select><input class="mc-busca" placeholder="Buscar atleta..." value="${mcEscape(monitorCargaState.busca)}" oninput="setMonitorCargaFiltro('busca',this.value)"><label class="mc-check"><input type="checkbox" ${monitorCargaState.somenteAlertas?'checked':''} onchange="setMonitorCargaFiltro('somenteAlertas',this.checked)"> Alertas</label><label class="mc-check"><input type="checkbox" ${monitorCargaState.regraOuro?'checked':''} onchange="setMonitorCargaFiltro('regraOuro',this.checked)"> Regra ouro</label><button class="mc-refresh" onclick="carregarMonitoramentoCarga()">Atualizar</button><button onclick="imprimirMonitoramentoCarga()">Imprimir/PDF</button></div><div class="mc-summary"><div><b>${res.total}</b><span>Registros</span></div><div class="ouro"><b>${res.ouro}</b><span>Regra ouro</span></div><div class="red"><b>${res.vermelho}</b><span>Sobrecarga</span></div><div class="yellow"><b>${res.amarelo}</b><span>Atenção</span></div><div><b>${res.alertas}</b><span>Com alertas</span></div></div><div id="mc-print-area"><p class="mc-note">CA e % variação aparecem a partir de 7 registros válidos de PSE. CC e ACWR aparecem a partir de 28 registros válidos.</p>${monitorCargaState.carregando?'<div class="mc-loading">Carregando dados...</div>':renderMonitoramentoCargaTabela(dados)}</div></div>`;
+ const html=`<div class="mc-card"><button class="mc-close" onclick="closeMonitoramentoCargaModal()">×</button><div class="mc-head"><img src="logo.png"><div><h2>Monitoramento de Carga</h2><p>PSR × PSE • sRPE 120min • últimos 7/28 registros válidos</p></div></div><div class="mc-filtros"><label>Ano de referência <select onchange="mcAlterarReferencia(this.value)"><option value="2027" ${monitorCargaState.referencia==='2027'?'selected':''}>2027</option><option value="2026" ${monitorCargaState.referencia==='2026'?'selected':''}>2026</option></select></label><label>Categoria <select onchange="setMonitorCargaFiltro('categoria',this.value)"><option value="todas">Todas</option>${Object.entries(spCategoriasReferencia(monitorCargaState.referencia)).map(([id,c])=>`<option value="${id}" ${monitorCargaState.categoria===id?'selected':''}>${mcEscape(c.label)}</option>`).join('')}</select></label><label>Data <input type="date" value="${mcEscape(monitorCargaState.data)}" onchange="setMonitorCargaFiltro('data',this.value)"></label><button onclick="setMonitorCargaFiltro('data','')">Todas datas</button><select onchange="setMonitorCargaFiltro('ano',this.value)"><option value="todos">Todos os anos</option>${anos.map(a=>`<option value="${mcEscape(a)}" ${monitorCargaState.ano===a?'selected':''}>${mcEscape(a)}</option>`).join('')}</select><select onchange="setMonitorCargaFiltro('zona',this.value)"><option value="todas">Todas as zonas</option><option value="azul" ${monitorCargaState.zona==='azul'?'selected':''}>Azul - baixa</option><option value="verde" ${monitorCargaState.zona==='verde'?'selected':''}>Verde - normal</option><option value="amarelo" ${monitorCargaState.zona==='amarelo'?'selected':''}>Amarelo - atenção</option><option value="vermelho" ${monitorCargaState.zona==='vermelho'?'selected':''}>Vermelho - sobrecarga</option><option value="sem" ${monitorCargaState.zona==='sem'?'selected':''}>Histórico insuficiente</option></select><input class="mc-busca" placeholder="Buscar atleta..." value="${mcEscape(monitorCargaState.busca)}" oninput="setMonitorCargaFiltro('busca',this.value)"><label class="mc-check"><input type="checkbox" ${monitorCargaState.somenteAlertas?'checked':''} onchange="setMonitorCargaFiltro('somenteAlertas',this.checked)"> Alertas</label><label class="mc-check"><input type="checkbox" ${monitorCargaState.regraOuro?'checked':''} onchange="setMonitorCargaFiltro('regraOuro',this.checked)"> Regra ouro</label><button class="mc-refresh" onclick="carregarMonitoramentoCarga()">Atualizar</button><button onclick="imprimirMonitoramentoCarga()">Imprimir/PDF</button></div><div class="mc-summary"><div><b>${res.total}</b><span>Registros</span></div><div class="ouro"><b>${res.ouro}</b><span>Regra ouro</span></div><div class="red"><b>${res.vermelho}</b><span>Sobrecarga</span></div><div class="yellow"><b>${res.amarelo}</b><span>Atenção</span></div><div><b>${res.alertas}</b><span>Com alertas</span></div></div><div id="mc-print-area"><p class="mc-note">CA e % variação aparecem a partir de 7 registros válidos de PSE. CC e ACWR aparecem a partir de 28 registros válidos.</p>${monitorCargaState.carregando?'<div class="mc-loading">Carregando dados...</div>':renderMonitoramentoCargaTabela(dados)}</div></div>`;
  const busca=modal.querySelector('.mc-busca');
  if(busca && document.activeElement===busca && modal.querySelector('.mc-summary') && modal.querySelector('#mc-print-area')){
   const template=document.createElement('template');template.innerHTML=html;
@@ -5092,10 +5695,10 @@ function setMonitorCargaFiltro(campo,valor){monitorCargaState[campo]=valor;rende
 async function carregarMonitoramentoCarga(){
  monitorCargaState.carregando=true;renderMonitoramentoCargaModal();
  try{
-  const {data,error}=await _supabase.from(MONITORAMENTO_CARGA_VIEW).select('*').order('data',{ascending:false}).limit(5000);
-  if(error)throw error;
-  monitorCargaState.lista=data||[];
-  if(!monitorCargaState.data&&monitorCargaState.lista.length)monitorCargaState.data=String(monitorCargaState.lista[0].data).slice(0,10);
+  const rows=[],page=1000,max=100000;
+  for(let from=0;;from+=page){const {data,error}=await _supabase.from(MONITORAMENTO_CARGA_VIEW).select('*').gte('data','2026-01-01').lte('data','2027-12-31').order('data',{ascending:false}).range(from,from+page-1);if(error)throw error;rows.push(...(data||[]));if(!data||data.length<page)break;if(from+page>=max)throw new Error('Limite de registros excedido.');}
+  monitorCargaState.lista=rows;
+  if(!monitorCargaState.data){const primeiro=rows.find(r=>String(r.data||'').startsWith(monitorCargaState.referencia+'-'));if(primeiro)monitorCargaState.data=String(primeiro.data).slice(0,10);}
  }catch(e){console.error(e);alert('Erro ao carregar Monitoramento de Carga. Verifique a view vw_monitoramento_carga_psr_pse no Supabase.');monitorCargaState.lista=[];}
  finally{monitorCargaState.carregando=false;renderMonitoramentoCargaModal();}
 }
@@ -5121,7 +5724,7 @@ let relatorioPsrPseExtraModal = {categoriaId:'sub16',filtroAno:'todos',busca:''}
 let relatorioPsrPseExtras = carregarRelatorioPsrPseExtras();
 
 function rppEscape(v){return typeof escapeHtmlJogos==='function'?escapeHtmlJogos(v):String(v??'').replace(/[&<>"']/g,s=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#039;'}[s]));}
-function rppCats(){return categoriasTrabalhoDiarioConfig();}
+function rppCats(){return spCategoriasReferencia(relatorioPsrPseState.referencia||'2027');}
 function rppCatIds(){return Object.keys(rppCats());}
 function rppDataISO(data){
  if(data instanceof Date && !isNaN(data)) return data.getFullYear()+'-'+String(data.getMonth()+1).padStart(2,'0')+'-'+String(data.getDate()).padStart(2,'0');
@@ -5170,7 +5773,7 @@ function salvarRelatorioPsrPseExtras(){/* Cadastro antigo desativado. */}
 function rppKeyAtletaId(id){return trabalhoChaveAtleta(id);}
 function rppKeyExtra(extra){const nome=normalizarTextoTrabalho(extra?.nomeCompleto||extra?.nome_completo||extra?.nome||'');const nasc=normalizarTextoTrabalho(extra?.nascimento||extra?.data_nascimento||'');const ano=normalizarTextoTrabalho(extra?.ano||'');return nome+'||'+(nasc||ano);}
 function rppNormalizarExtra(item,catId){const id=item?.id||item||{};return {nomeCompleto:normalizarTextoTrabalho(id.nomeCompleto||id.nome_completo||id.nome||''),apelido:normalizarTextoTrabalho(id.apelido||id.nomeCompleto||id.nome||''),nascimento:normalizarTextoTrabalho(id.nascimento||''),ano:normalizarTextoTrabalho(id.ano||''),categoriaId:catId};}
-function rppExtraList(catId){return aeExtrasCat(catId,relatorioPsrPseState.tipo).map(a=>rppNormalizarExtra(a,catId));}
+function rppExtraList(catId){return spExtrasReferencia(catId,relatorioPsrPseState.tipo,relatorioPsrPseState.referencia||'2027').map(a=>rppNormalizarExtra(a,catId));}
 function rppLocalizarExtra(extra){
  const nome=normalizarTextoTrabalho(extra?.nomeCompleto||extra?.nome_completo||extra?.nome||'');
  const nasc=rppNormNasc(extra?.nascimento||extra?.data_nascimento||'');
@@ -5390,7 +5993,7 @@ function rppIndexarAnulacoesPse(rows){
  (rows||[]).forEach(r=>{
   const dia=rppIsoData(r.data),key=rppChaveAtletaAnularPse(r);if(!dia||!key)return;
   const id=dia+'|'+key,stamp=String(r.atualizado||r.atualizado_em||'');
-  const catAtual=typeof AE.categoria==='function'?AE.categoria(r,'avd'):'';
+  const catAtual=spCategoriaPorReferencia(AE.ano(r,'avd'),dia.slice(0,4));
   const preferida=r.categoria===catAtual?1:0,prev=latest.get(id);
   if(!prev||stamp>prev.stamp||(stamp===prev.stamp&&preferida>=prev.preferida))latest.set(id,{value:r.anular_pse===true||r.anular_pse==='true',stamp,preferida});
  });
@@ -5449,7 +6052,7 @@ function rppChaveExtraAtleta(extra,item){
  if(item&&item.id) return rppKeyAtletaId(item.id)||rppKeyExtra(extra);
  return rppKeyExtra(extra);
 }
-function rppAtletasCategoriaTodas(catId){return aeAtletasCat(catId,relatorioPsrPseState.tipo);}
+function rppAtletasCategoriaTodas(catId){return spRosterReferencia(catId,relatorioPsrPseState.tipo,relatorioPsrPseState.referencia||'2027');}
 function rppAtletaNoGrupoMediaPse(atleta,grupo){
  if(relatorioPsrPseState.tipo!=='pse'||!grupo)return true;
  const goleiro=rppAtletaEhGoleiro(atleta);
@@ -5828,7 +6431,7 @@ function renderRelatorioPsrPse(){
  const cats=rppCats();const atletas=rppAtletasRelatorio();
  const tabela=relatorioPsrPseState.carregando?'<div class="rpp-loading">Carregando respostas...</div>':(relatorioPsrPseState.view==='medias'?rppRenderMedias():(relatorioPsrPseState.view==='notas'?rppRenderTabelaNotas(atletas):rppRenderTabelaResumo(atletas)));
  const dataBR=rppBR(relatorioPsrPseState.data,true);
- modal.innerHTML=`<div class="rpp-card"><button class="rpp-close" onclick="closeRelatorioPsrPse()">×</button><div class="rpp-head"><div class="rpp-extra-box"><div class="rpp-extra-chips">${rppRenderExtrasChips()}</div></div><div class="rpp-title"><h2>${relatorioPsrPseState.tipo.toUpperCase()}</h2><strong>${dataBR}</strong><small>${rppTituloView()}</small></div><div class="rpp-cat-box">${Object.keys(cats).map(id=>`<label><input type="checkbox" ${relatorioPsrPseState.categorias[id]?'checked':''} onchange="toggleRelatorioPsrPseCategoria('${id}',this.checked)"> ${rppEscape(cats[id].label)}</label>`).join('')}</div></div><div class="rpp-toolbar"><label>Dia <input type="date" value="${relatorioPsrPseState.data}" onchange="setRelatorioPsrPseData(this.value)"></label><button type="button" class="${relatorioPsrPseState.view==='notas'?'active':''}" onclick="setRelatorioPsrPseView('notas')">Notas do dia</button><button type="button" class="${relatorioPsrPseState.view==='diario'?'active':''}" onclick="setRelatorioPsrPseView('diario')">Relatório diário</button><button type="button" class="${relatorioPsrPseState.view==='semanal'?'active':''}" onclick="setRelatorioPsrPseView('semanal')">Relatório semanal</button><button type="button" class="${relatorioPsrPseState.view==='mensal'?'active':''}" onclick="setRelatorioPsrPseView('mensal')">Relatório mensal</button><button type="button" class="${relatorioPsrPseState.view==='medias'?'active':''}" onclick="setRelatorioPsrPseView('medias')">Médias</button><button type="button" class="print" onclick="imprimirRelatorioPsrPse()"><i class="fa-solid fa-print"></i> Imprimir/Exportar</button></div><div class="rpp-meta${relatorioPsrPseState.view==='medias'?' rpp-no-print':''}"><span>${relatorioPsrPseState.view==='medias'?'Todas as categorias':rppEscape(rppCategoriasTitulo())}</span><span>${relatorioPsrPseState.view==='medias'?'':atletas.length+' atleta(s)'}</span></div><div id="rpp-print-area" class="rpp-print-area"><div class="rpp-print-title"><img src="logo.png"><div><h2>${rppEscape(rppTituloView())}</h2><p>${relatorioPsrPseState.view==='medias'?'Todas as categorias':rppEscape(rppCategoriasTitulo())}</p></div><img src="logo.png"></div>${relatorioPsrPseState.tipo==='pse'?`<div class="rpp-legenda-pse"><span><b>1–2</b> leve</span><span><b>3–4</b> médio</span><span><b>5–6</b> pesado</span><span><b>7</b> esforço máximo</span></div>`:''}<div class="rpp-table-wrap">${tabela}</div></div></div>`;
+ modal.innerHTML=`<div class="rpp-card"><button class="rpp-close" onclick="closeRelatorioPsrPse()">×</button><div class="rpp-head"><div class="rpp-extra-box"><div class="rpp-extra-chips">${rppRenderExtrasChips()}</div></div><div class="rpp-title"><h2>${relatorioPsrPseState.tipo.toUpperCase()}</h2><strong>${dataBR}</strong><small>${rppTituloView()}</small></div><div class="rpp-cat-box">${Object.keys(cats).map(id=>`<label><input type="checkbox" ${relatorioPsrPseState.categorias[id]?'checked':''} onchange="toggleRelatorioPsrPseCategoria('${id}',this.checked)"> ${rppEscape(cats[id].label)}</label>`).join('')}</div></div><div class="rpp-toolbar"><label>Ano de referência <select onchange="rppAlterarReferencia(this.value)"><option value="2027" ${relatorioPsrPseState.referencia==='2027'?'selected':''}>2027</option><option value="2026" ${relatorioPsrPseState.referencia==='2026'?'selected':''}>2026</option></select></label><label>Dia <input type="date" min="${relatorioPsrPseState.referencia}-01-01" max="${relatorioPsrPseState.referencia}-12-31" value="${relatorioPsrPseState.data}" onchange="setRelatorioPsrPseData(this.value)"></label><button type="button" class="${relatorioPsrPseState.view==='notas'?'active':''}" onclick="setRelatorioPsrPseView('notas')">Notas do dia</button><button type="button" class="${relatorioPsrPseState.view==='diario'?'active':''}" onclick="setRelatorioPsrPseView('diario')">Relatório diário</button><button type="button" class="${relatorioPsrPseState.view==='semanal'?'active':''}" onclick="setRelatorioPsrPseView('semanal')">Relatório semanal</button><button type="button" class="${relatorioPsrPseState.view==='mensal'?'active':''}" onclick="setRelatorioPsrPseView('mensal')">Relatório mensal</button><button type="button" class="${relatorioPsrPseState.view==='medias'?'active':''}" onclick="setRelatorioPsrPseView('medias')">Médias</button><button type="button" class="print" onclick="imprimirRelatorioPsrPse()"><i class="fa-solid fa-print"></i> Imprimir/Exportar</button></div><div class="rpp-meta${relatorioPsrPseState.view==='medias'?' rpp-no-print':''}"><span>${relatorioPsrPseState.view==='medias'?'Todas as categorias':rppEscape(rppCategoriasTitulo())}</span><span>${relatorioPsrPseState.view==='medias'?'':atletas.length+' atleta(s)'}</span></div><div id="rpp-print-area" class="rpp-print-area"><div class="rpp-print-title"><img src="logo.png"><div><h2>${rppEscape(rppTituloView())}</h2><p>${relatorioPsrPseState.view==='medias'?'Todas as categorias':rppEscape(rppCategoriasTitulo())}</p></div><img src="logo.png"></div>${relatorioPsrPseState.tipo==='pse'?`<div class="rpp-legenda-pse"><span><b>1–2</b> leve</span><span><b>3–4</b> médio</span><span><b>5–6</b> pesado</span><span><b>7</b> esforço máximo</span></div>`:''}<div class="rpp-table-wrap">${tabela}</div></div></div>`;
  modal.style.display='flex';
 }
 let rppRespCache={inicio:'',fim:'',rows:[]};
@@ -5893,13 +6496,13 @@ async function carregarRespostasRelatorioPsrPse(){
 }
 async function openRelatorioPsrPse(tipo){
  if(!await aeExigir())return;
- relatorioPsrPseState={tipo:tipo==='pse'?'pse':'psr',data:rppDataPadrao(),view:'notas',sort:{key:'nome',dir:'asc'},categorias:rppDefaultCategorias(),respostas:[],carregando:false};
+ relatorioPsrPseState={tipo:tipo==='pse'?'pse':'psr',referencia:'2027',data:rppAjustarFimSemanaParaSexta(spDataInicialReferencia('2027')),view:'notas',sort:{key:'nome',dir:'asc'},categorias:{},respostas:[],carregando:false};relatorioPsrPseState.categorias=rppDefaultCategorias();
  let modal=document.getElementById('relatorio-psrpse-modal');
  if(!modal){modal=document.createElement('div');modal.id='relatorio-psrpse-modal';modal.className='rpp-overlay';document.body.appendChild(modal);modal.addEventListener('click',e=>{if(e.target===modal)closeRelatorioPsrPse();});}
  modal.style.display='flex';renderRelatorioPsrPse();await carregarRespostasRelatorioPsrPse();
 }
 function closeRelatorioPsrPse(){rppLoadRequest++;const modal=document.getElementById('relatorio-psrpse-modal');if(modal)modal.style.display='none';}
-function setRelatorioPsrPseData(valor){relatorioPsrPseState.data=rppAjustarFimSemanaParaSexta(valor||rppDataPadrao());carregarRespostasRelatorioPsrPse();}
+function setRelatorioPsrPseData(valor){const ref=relatorioPsrPseState.referencia||'2027';if(!String(valor||'').startsWith(ref+'-')){alert('Selecione uma data de '+ref+'.');renderRelatorioPsrPse();return;}relatorioPsrPseState.data=rppAjustarFimSemanaParaSexta(valor);carregarRespostasRelatorioPsrPse();}
 function setRelatorioPsrPseView(view){relatorioPsrPseState.view=view;relatorioPsrPseState.sort=rppDefaultSortParaView(view,relatorioPsrPseState.tipo);carregarRespostasRelatorioPsrPse();}
 function toggleRelatorioPsrPseCategoria(catId,checked){relatorioPsrPseState.categorias[catId]=!!checked;renderRelatorioPsrPse();}
 function sortRelatorioPsrPse(key){
@@ -5939,7 +6542,7 @@ function relatoriosDadosAtuais(){
  const anosMarcados=Array.from(document.querySelectorAll('#relatorios-modal .relatorio-ano-chk:checked')).map(x=>x.value);
  const anosFiltro=anosMarcados.length?anosMarcados:relatoriosAnosDisponiveis();
  const cols=relatoriosColunas(tipo);
- let dados=(excelData||[]).map((row,index)=>({row,index})).filter(item=>(document.getElementById('ae-rel-cat')?.value?aeFisicoCat(item.row)===document.getElementById('ae-rel-cat').value:aeFisicoMatches(item.row,anosFiltro))).map(item=>{const linha=relatoriosLinha(item.row,evalNum);linha.__index=item.index;return linha;});
+ let dados=(excelData||[]).map((row,index)=>({row,index})).filter(item=>(document.getElementById('ae-rel-cat')?.value?(AE.estado.ready&&spCategoriaAno2027(AE.ano(aeIdRow(item.row),'fisico'))===document.getElementById('ae-rel-cat').value):aeFisicoMatches(item.row,anosFiltro))).map(item=>{const linha=relatoriosLinha(item.row,evalNum);linha.__index=item.index;return linha;});
  const sort=window.__relatoriosSort||{key:'anoNome',dir:'asc'};
  const col=cols.find(c=>c.key===sort.key);
  dados.sort((a,b)=>{
@@ -5985,7 +6588,7 @@ function atualizarBotaoRelatorioIndividual(state){
  btn.disabled=!ativo;
 }
 function relatoriosAnosTitulo(state){
- const extraCat=document.getElementById('ae-rel-cat')?.value;if(extraCat)return AE.categorias[extraCat]?.label||extraCat;
+ const extraCat=document.getElementById('ae-rel-cat')?.value;if(extraCat)return sp2027CategoriasComExtras()[extraCat]?.label||extraCat;
  const anos=(state.anosMarcados&&state.anosMarcados.length)?state.anosMarcados:[];
  if(anos.length===0)return 'Todos os anos';
  return anos.join(' / ');
@@ -6087,9 +6690,9 @@ async function relatorioIndividualBuscarEstatisticasJogos(atletaIndex){
  const alvo={nomeCompleto:nomeCompletoAtletaJogos(row)||relatoriosNomeAtleta(row),ano:relatoriosAnoAtleta(row),nascimento:nascimentoAtletaJogos(row)};
  const stats={jogos:0,vitorias:0,empates:0,derrotas:0,minutos:0,gols:0,amarelo:0,vermelho:0};
  try{
-  const {data,error}=await _supabase.from('jogos').select('professor,numero_jogo,nome,dados');
-  if(error)throw error;
-  (data||[]).forEach(j=>{
+  const data=[],page=1000;
+  for(let from=0;;from+=page){const r=await _supabase.from('jogos').select('id,professor,numero_jogo,nome,dados').order('id',{ascending:true}).range(from,from+page-1);if(r.error)throw r.error;data.push(...(r.data||[]));if(!r.data||r.data.length<page)break;if(from+page>=100000)throw new Error('Limite de jogos excedido.');}
+  data.forEach(j=>{
    const atleta=(j.dados?.atletas||[]).find(a=>String(a.nomeCompleto||'').trim()===alvo.nomeCompleto&&String(a.nascimento||'').trim()===alvo.nascimento&&String(a.ano||'').trim()===alvo.ano);
    if(!atleta)return;
    const minutos=parseInt(atleta.minutos||0,10)||0;
@@ -6162,7 +6765,7 @@ function relatoriosMediaValores(dados,key){
  if(!vals.length)return NaN;
  return vals.reduce((a,b)=>a+b,0)/vals.length;
 }
-function relatoriosMediasCategoria(state){return Object.fromEntries(['peso','altura','predita','gordura','nivel','distancia','salto1','salto2','salto3','melhorSalto','aceleracao','velocidade','agilidade'].map(k=>[k,relatoriosMediaValores(state.dados,k)]));}
+function relatoriosMediasCategoria(state){return Object.fromEntries(['peso','altura','predita','mo','gordura','nivel','distancia','salto1','salto2','salto3','melhorSalto','aceleracao','velocidade','agilidade'].map(k=>[k,relatoriosMediaValores(state.dados,k)]));}
 function relatoriosFormatoMedia(valor,sufixo=''){
  if(isNaN(valor))return '-';
  return valor.toFixed(2).replace('.',',')+sufixo;
@@ -6190,7 +6793,7 @@ function relatoriosColunasPDF(tipo){
  if(tipo==='potencia')return base.concat([{key:'salto1',label:'Salto 1'},{key:'salto2',label:'Salto 2'},{key:'salto3',label:'Salto 3'},{key:'melhorSalto',label:'Melhor Salto'}]);
  if(tipo==='velocidade')return base.concat([{key:'aceleracao',label:'Aceleração'},{key:'velocidade',label:'Velocidade'}]);
  if(tipo==='agilidade')return base.concat([{key:'agilidade',label:'Agilidade'}]);
- return base.concat([{key:'peso',label:'Peso',unit:' Kg'},{key:'altura',label:'Altura',unit:' m'},{key:'predita',label:'Altura Predita',unit:' m'},{key:'gordura',label:'% de Gordura'},{key:'distancia',label:'Distância'},{key:'melhorSalto',label:'Salto'},{key:'aceleracao',label:'Aceleração'},{key:'velocidade',label:'Velocidade'},{key:'agilidade',label:'Agilidade'}]);
+ return base.concat([{key:'peso',label:'Peso',unit:' Kg'},{key:'altura',label:'Altura',unit:' m'},{key:'predita',label:'Altura Predita',unit:' m'},{key:'mo',label:'MO'},{key:'gordura',label:'% de Gordura'},{key:'distancia',label:'Distância'},{key:'melhorSalto',label:'Salto'},{key:'aceleracao',label:'Aceleração'},{key:'velocidade',label:'Velocidade'},{key:'agilidade',label:'Agilidade'}]);
 }
 function relatoriosValorPDF(row,col){
  const v=row[col.key];
@@ -10655,18 +11258,20 @@ async function tpApagarProjeto(nome){
 }
 
 
-let avdState={cat:'',data:'',notas:{},anularPse:{},respostasDia:[],anotacao:'',jogo:false,dias:[],extras:null,carregando:false};
+let avdState={referencia:'2027',erroCarregamento:false,cat:'',data:'',notas:{},anularPse:{},respostasDia:[],anotacao:'',jogo:false,dias:[],extras:null,carregando:false};
 function avdHoje(){const d=new Date();return d.getFullYear()+'-'+String(d.getMonth()+1).padStart(2,'0')+'-'+String(d.getDate()).padStart(2,'0');}
-function avdCats(){return typeof categoriasTrabalhoDiarioConfig==='function'?categoriasTrabalhoDiarioConfig():{sub11:{label:'Sub 11',anos:['2015','2016','2017','2018']},sub12:{label:'Sub 12',anos:['2014']},sub13:{label:'Sub 13',anos:['2013']},sub16:{label:'Sub 16',anos:['2012','2011','2010','2009']}};}
+function avdCats(){return spCategoriasReferencia(avdState.referencia||'2027');}
 function avdCatIds(){return Object.keys(avdCats());}
 function avdExtrasVazio(){ const v={}; avdCatIds().forEach(id=>v[id]=[]); return v; }
-async function avdLoadExtras(){await AE.load();avdState.extras=Object.fromEntries(avdCatIds().map(c=>[c,aeExtrasCat(c,'avd').map(a=>({...a.id,atleta_key:avdChaveId(a.id)}))]));return avdState.extras;}
+async function avdLoadExtras(){await AE.load();avdState.extras=Object.fromEntries(avdCatIds().map(c=>[c,spExtrasReferencia(c,'avd',avdState.referencia||'2027').map(a=>({...a.id,atleta_key:avdChaveId(a.id)}))]));return avdState.extras;}
 function avdChaveId(id){return (typeof trabalhoChaveAtleta==='function'?trabalhoChaveAtleta(id):((id?.nomeCompleto||'')+'||'+(id?.nascimento||'')));}
-function avdAtletasCat(catId){return aeAtletasCat(catId,'avd').sort((a,b)=>String(a.id.apelido||a.id.nomeCompleto||'').localeCompare(String(b.id.apelido||b.id.nomeCompleto||''),'pt-BR',{sensitivity:'base'})||String(a.id.nomeCompleto||'').localeCompare(String(b.id.nomeCompleto||''),'pt-BR',{sensitivity:'base'}));}
+function avdAtletasCat(catId){return spRosterReferencia(catId,'avd',avdState.referencia||'2027').sort((a,b)=>String(a.id.apelido||a.id.nomeCompleto||'').localeCompare(String(b.id.apelido||b.id.nomeCompleto||''),'pt-BR',{sensitivity:'base'})||String(a.id.nomeCompleto||'').localeCompare(String(b.id.nomeCompleto||''),'pt-BR',{sensitivity:'base'}));}
 function avdAtletas(){ return avdAtletasCat(avdState.cat); }
 function avdNota(k){ const n=avdState.notas[k]; return (n===0||n)?n:3; }
 async function openAvaliacaoDiaria(){
+ if(spAvdBusy||!spAvdPodeSairPendente())return;
  if(!await aeExigir())return;
+ spAvdLoadSeq++;spAvdListSeq++;avdState.referencia='2027';avdState.data=spDataInicialReferencia('2027');avdState.erroCarregamento=false;
  avdState.cat='';
  avdState.anotacao='';
  avdState.notas={};
@@ -10680,9 +11285,9 @@ async function openAvaliacaoDiaria(){
  await avdLoadExtras();
  avdRender();
 }
-function closeAvaliacaoDiaria(){ const m=document.getElementById('avd-modal'); if(m) m.style.display='none'; }
-function avdSetCat(id){ avdState.cat=id; avdListarDias().then(avdCarregarDia); }
-function avdSetData(v){ avdState.data=v; avdCarregarDia(); }
+function closeAvaliacaoDiaria(){ if(spAvdBusy||!spAvdPodeSairPendente())return;spAvdLoadSeq++;spAvdListSeq++;const m=document.getElementById('avd-modal'); if(m) m.style.display='none'; }
+function avdSetCat(id){if(spAvdBusy||!avdCatIds().includes(id))return;if(!spAvdPodeSairPendente()){avdRender();return;}spAvdLoadSeq++;avdState.cat=id;avdState.carregando=true;avdState.erroCarregamento=false;avdRender();const ref=avdState.referencia;avdListarDias().then(()=>{if(avdState.cat===id&&avdState.referencia===ref)avdCarregarDia();}); }
+function avdSetData(v){if(spAvdBusy)return;if(!spAvdPodeSairPendente()){avdRender();return;}if(!spAvdDataValida(v,avdState.referencia)){alert('Selecione uma data de '+avdState.referencia+'.');avdRender();return;}avdState.data=v;avdCarregarDia(); }
 function avdSetNota(k,n){ avdState.notas[k]=n; document.querySelectorAll('.avd-notas').forEach(el=>{ if(el.getAttribute('data-k')===k){ el.querySelectorAll('button').forEach(b=>b.classList.toggle('on', Number(b.dataset.n)===n)); } }); }
 function avdSetAnularPse(k,marcado){avdState.anularPse[k]=!!marcado;}
 function avdPsrNumCampo(v){
@@ -10734,7 +11339,7 @@ function avdTextoPsrPse(a, medPsr, medPse, row){
  return 'PSR '+avdMediaBR(psr)+' ('+avdMediaBR(medPsr)+') - PSE '+avdMediaBR(pse)+' ('+avdMediaBR(medPse)+')';
 }
 function avdMediasDia(){
- const vals=mod=>aeAtletasCat(avdState.cat,mod).map(a=>mod==='psr'?avdPsrNotaMonitoramento(avdRespDoAtleta(a)):avdPseNum(avdRespDoAtleta(a))).filter(n=>n!=null);
+ const vals=mod=>spRosterReferencia(avdState.cat,mod,avdState.referencia||'2027').map(a=>mod==='psr'?avdPsrNotaMonitoramento(avdRespDoAtleta(a)):avdPseNum(avdRespDoAtleta(a))).filter(n=>n!=null);
  const media=v=>v.length?v.reduce((a,b)=>a+b,0)/v.length:null;
  return {psr:media(vals('psr')),pse:media(vals('pse'))};
 }
@@ -10742,7 +11347,7 @@ function avdMediasDia(){
 let avdRelState={cat:'',modo:'sempre',tipo:'treino_jogo',de:'',ate:'',linhas:[],carregando:false,sort:{key:'nome',dir:'asc'}};
 function avdRelISO(d){return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;}
 function avdRelParse(iso){const m=String(iso||'').match(/^(\d{4})-(\d{2})-(\d{2})/);return m?new Date(+m[1],+m[2]-1,+m[3]):new Date();}
-function avdRelPeriodo(){
+function avdRelPeriodoBase(){
  const ref=avdRelParse(avdState.data||avdRelISO(new Date()));
  const modo=avdRelState.modo||'sempre';
  if(modo==='sempre') return {de:'',ate:''};
@@ -10759,6 +11364,7 @@ function avdRelPeriodo(){
  }
  return {de:avdRelState.de||'',ate:avdRelState.ate||''};
 }
+function avdRelPeriodo(){const p=avdRelPeriodoBase(),ref=avdState.referencia||'2027',de=ref+'-01-01',ate=ref+'-12-31';return {de:p.de&&p.de>de?p.de:de,ate:p.ate&&p.ate<ate?p.ate:ate};}
 function openAvdRelatorio(){
  avdRelRequest++;
  avdRelState={cat:'',modo:'sempre',tipo:'treino_jogo',de:'',ate:'',linhas:[],carregando:false,sort:{key:'nome',dir:'asc'}};
@@ -10858,7 +11464,7 @@ function imprimirAvdRelatorio(){
  const lab=(cats[avdRelState.cat]&&cats[avdRelState.cat].label)||avdRelState.cat;
  const modo=avdRelState.modo||'sempre';
  const per=avdRelPeriodo();
- let periodo='Sempre';
+ let periodo='Temporada '+avdState.referencia;
  if(modo==='semana') periodo='Semana '+avdBR(per.de)+' a '+avdBR(per.ate);
  else if(modo==='mes') periodo='Mês '+avdBR(per.de)+' a '+avdBR(per.ate);
  else if(modo==='periodo') periodo=(per.de||per.ate)?(avdBR(per.de)+' a '+avdBR(per.ate)):'Período';
@@ -10877,13 +11483,13 @@ function renderAvdRelatorio(){
  const modo=avdRelState.modo||'sempre';
  const catBtns=avdCatIds().map(id=>`<button type="button" class="avd-rel-cat${avdRelState.cat===id?' on':''}" onclick="avdRelEscolherCat('${id}')">${avdEsc((cats[id]&&cats[id].label)||id)}</button>`).join('');
  const per=avdRelPeriodo();
- let periodoTxt='Sempre';
+ let periodoTxt='Temporada '+avdState.referencia;
  if(modo==='semana') periodoTxt='Semana '+avdBR(per.de)+' a '+avdBR(per.ate);
  else if(modo==='mes') periodoTxt='Mês '+avdBR(per.de)+' a '+avdBR(per.ate);
  else if(modo==='periodo') periodoTxt=(per.de||per.ate)? (avdBR(per.de)+' a '+avdBR(per.ate)) : 'Período';
  const tipo=avdRelState.tipo||'treino_jogo';
  const filtros=`<div class="avd-rel-filtros">
-  <button type="button" class="${modo==='sempre'?'on':''}" onclick="avdRelSetModo('sempre')">Sempre</button>
+  <button type="button" class="${modo==='sempre'?'on':''}" onclick="avdRelSetModo('sempre')">Temporada</button>
   <button type="button" class="${modo==='semana'?'on':''}" onclick="avdRelSetModo('semana')">Semana</button>
   <button type="button" class="${modo==='mes'?'on':''}" onclick="avdRelSetModo('mes')">Mês</button>
   <button type="button" class="${modo==='periodo'?'on':''}" onclick="avdRelSetModo('periodo')">Período</button>
@@ -10938,57 +11544,32 @@ function avdRender(){
  m.innerHTML=`<div class="avd-card">
   <button class="avd-close" onclick="closeAvaliacaoDiaria()">×</button>
   <h2>Avaliação Diária</h2>
+  <label>Ano de referência <select onchange="spAvdMudarReferencia(this.value)"><option value="2027" ${avdState.referencia==='2027'?'selected':''}>2027</option><option value="2026" ${avdState.referencia==='2026'?'selected':''}>2026</option></select></label>
   <div class="avd-cats">${avdCatIds().map(id=>`<label><input type="radio" name="avd-cat" ${avdState.cat===id?'checked':''} onchange="avdSetCat('${id}')"> ${avdEsc(cats[id].label)}</label>`).join('')}
    ${aeTextoCentral()}
   </div>
   <div class="avd-toolbar">
-   <label>Data <input type="date" value="${avdState.data}" onchange="avdSetData(this.value)"></label>
+   <label>Data <input type="date" min="${avdState.referencia}-01-01" max="${avdState.referencia}-12-31" value="${avdState.data}" onchange="avdSetData(this.value)"></label>
    <label>Dias salvos <select onchange="if(this.value)avdSetData(this.value)"><option value="">—</option>${diasOpts}</select></label>
    <button type="button" class="avd-save" onclick="avdSalvar()">Salvar</button>
    <button type="button" class="avd-del" onclick="avdExcluirDia()">Excluir dia</button>
    <button type="button" class="avd-print" onclick="avdRelatorio()">Imprimir/Exportar</button>
    <button type="button" class="avd-rel" onclick="openAvdRelatorio()">Relatório</button>
   </div>
+  ${spAvdPendente?`<div role="alert" style="margin:10px 0;padding:10px;border:1px solid #c08b18;border-radius:6px;background:#fff6d8;color:#503800"><strong>Salvamento não confirmado.</strong> O banco pode ter recebido somente parte dos dados. Os valores editados continuam nesta tela. <button type="button" onclick="spAvdConferirNovamente()">Conferir novamente</button> <button type="button" onclick="spAvdReabrirSalvo()">Reabrir dados salvos</button></div>`:''}
   <div class="avd-legenda"><span><b>F</b> falta</span><span><b>X</b> sem nota</span><span><b>DM</b> lesionado (só fortalecimento)</span><span><b>NC</b> não convocado</span><span><b>1–2</b> fraco</span><span><b>3</b> médio</span><span><b>4–5</b> bom</span><span><b>PSE</b> desempenho autoavaliado</span></div>
-  <div class="avd-list">${avdState.carregando?'<p class="avd-empty">Carregando...</p>':rows}</div>
+  <div class="avd-list">${avdState.carregando?'<p class="avd-empty">Carregando...</p>':avdState.erroCarregamento?'<p class="avd-empty">Falha no carregamento. Escolha a data novamente para tentar.</p>':rows}</div>
   <label class="avd-jogo-lab"><input type="checkbox" id="avd-jogo" ${avdState.jogo?'checked':''} onchange="avdState.jogo=this.checked"> <b>Jogo</b> neste dia</label>
   <label class="avd-anot-lab">Objetivos e informações do dia</label>
   <textarea id="avd-anotacao" class="avd-anot" rows="4" placeholder="Objetivo do treino e anotações...">${avdEsc(avdState.anotacao||'')}</textarea>
  </div>`;
+ if(spAvdBusy||avdState.carregando)m.querySelectorAll('button,input,select,textarea').forEach(el=>el.disabled=true);
+ else if(spAvdPendente)m.querySelectorAll('.avd-save,.avd-del,.avd-list button,.avd-list input,#avd-jogo,#avd-anotacao').forEach(el=>el.disabled=true);
 }
 function avdEsc(t){return String(t||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/"/g,'&quot;');}
 function avdBR(iso){const p=String(iso||'').slice(0,10).split('-'); return p.length===3?p[2]+'/'+p[1]+'/'+p[0]:iso;}
-async function avdListarDias(){
- if(!avdState.cat){ avdState.dias=[]; return; }
- try{
-  const {data,error}=await _supabase.from('avaliacao_diaria_dias').select('data').eq('categoria',avdState.cat).order('data',{ascending:false}).limit(180);
-  if(error) throw error;
-  avdState.dias=(data||[]).map(r=>String(r.data).slice(0,10));
- }catch(e){ avdState.dias=[]; console.warn(e); }
-}
-async function avdCarregarDia(){
- if(!avdState.cat){ avdState.carregando=false; avdRender(); return; }
- avdState.carregando=true; avdState.respostasDia=[]; avdRender();
- const atletas=avdAtletas();
- const notas={},anularPse={};
- atletas.forEach(a=>{ const k=avdChaveId(a.id); notas[k]=3; anularPse[k]=false; });
- avdState.anotacao=''; avdState.jogo=false;
- try{
-  const [{data:dia},{data:rows},{data:resp}]=await Promise.all([
-   _supabase.from('avaliacao_diaria_dias').select('anotacao,jogo').eq('data',avdState.data).eq('categoria',avdState.cat).maybeSingle(),
-   aeAvdLerTabela('avaliacao_diaria_notas',avdState.data,avdState.data).then(rows=>({data:aeAvdNotasParaCategoria(rows,avdState.cat)})),
-   _supabase.from('portal_respostas_diarias').select('nome_completo,nascimento,psr,pse').eq('data',avdState.data)
-  ]);
-  if(dia && dia.anotacao!=null) avdState.anotacao=dia.anotacao;
-  if(dia && dia.jogo!=null) avdState.jogo=!!dia.jogo;
-  (rows||[]).forEach(r=>{ if(r.atleta_key!=null){notas[r.atleta_key]=Number(r.nota);anularPse[r.atleta_key]=r.anular_pse===true||r.anular_pse==='true';} });
-  avdState.respostasDia=resp||[];
- }catch(e){ console.warn(e); }
- avdState.notas=notas;
- avdState.anularPse=anularPse;
- avdState.carregando=false;
- avdRender();
-}
+
+
 let avdAnularPseColunaOK=false;
 async function avdVerificarColunaAnularPse(){
  if(avdAnularPseColunaOK)return true;
@@ -11001,39 +11582,51 @@ async function avdVerificarColunaAnularPse(){
  avdAnularPseColunaOK=true;return true;
 }
 async function avdSalvar(){
- if(!await aeExigir())return;
- if(!avdState.cat){ alert('Selecione uma categoria.'); return; }
- if(!await avdVerificarColunaAnularPse())return;
- const ta=document.getElementById('avd-anotacao');
- if(ta) avdState.anotacao=ta.value||'';
- const atletas=avdAtletas();
- const payload=atletas.map(a=>{
-  const id=a.id||{}; const k=avdChaveId(id);
-  return { data:avdState.data, categoria:avdState.cat, atleta_key:k, nome_completo:id.nomeCompleto||'', nascimento:id.nascimento||'', ano:id.ano||'', nota:avdNota(k), anular_pse:avdState.anularPse[k]===true, atualizado:new Date().toISOString() };
- }).filter(x=>x.atleta_key && x.atleta_key!=='||');
- const jogoEl=document.getElementById('avd-jogo');
- if(jogoEl) avdState.jogo=!!jogoEl.checked;
- const {error:e1}=await _supabase.from('avaliacao_diaria_dias').upsert({ data:avdState.data, categoria:avdState.cat, anotacao:avdState.anotacao||'', jogo:!!avdState.jogo, atualizado:new Date().toISOString() },{ onConflict:'data,categoria' });
- if(e1){ alert('Não salvou o dia.\n'+e1.message); return; }
- if(payload.length){
-  const {error:e2}=await _supabase.from('avaliacao_diaria_notas').upsert(payload,{ onConflict:'data,categoria,atleta_key' });
-  if(e2){if(rppColunaAnularPseAusente(e2))alert('Não salvou as notas: atualize o schema do Supabase executando o SQL ANULAR PSE.\n'+e2.message);else alert('Não salvou as notas.\n'+e2.message);return;}
- }
- await avdListarDias();
- avdRender();
- alert('Avaliação salva.');
+ if(spAvdPendente){alert('O salvamento anterior ainda não foi confirmado. Confira novamente ou reabra os dados salvos.');return;}
+ if(spAvdBusy||avdState.carregando||avdState.erroCarregamento){alert('Aguarde ou recarregue a avaliação antes de continuar.');return;}
+ if(!spAvdDataValida(avdState.data,avdState.referencia)||!avdCatIds().includes(avdState.cat)){alert('Selecione categoria e data válidas da temporada.');return;}
+ const anotacaoAtual=document.getElementById('avd-anotacao');if(anotacaoAtual)avdState.anotacao=anotacaoAtual.value;
+ const jogoAtual=document.getElementById('avd-jogo');if(jogoAtual)avdState.jogo=!!jogoAtual.checked;
+ spAvdBusy=true;avdRender();
+ try{
+  if(!await aeExigir()||!await avdVerificarColunaAnularPse())return;
+  const cat=avdState.cat,data=avdState.data,referencia=avdState.referencia,anotacao=String(avdState.anotacao||''),jogo=!!avdState.jogo;
+  const payload=avdAtletas().map(a=>{
+   const id=a.id||{},k=avdChaveId(id);
+   return {data,categoria:cat,atleta_key:k,nome_completo:id.nomeCompleto||'',nascimento:id.nascimento||'',ano:id.ano||'',nota:avdNota(k),anular_pse:avdState.anularPse[k]===true,atualizado:new Date().toISOString()};
+  }).filter(x=>x.atleta_key&&x.atleta_key!=='||');
+  await spAvdConferirVersao();
+  spAvdPendente={cat,data,referencia,anotacao,jogo,payload};
+  try{
+   const dia=await _supabase.from('avaliacao_diaria_dias').upsert({data,categoria:cat,anotacao,jogo,atualizado:new Date().toISOString()},{onConflict:'data,categoria'});
+   if(dia.error)throw dia.error;
+   if(payload.length){const notas=await _supabase.from('avaliacao_diaria_notas').upsert(payload,{onConflict:'data,categoria,atleta_key'});if(notas.error)throw notas.error;}
+  }catch(e){console.warn('Avaliação: resposta de gravação incompleta.',e);}
+  // Até mesmo uma resposta de erro pode chegar depois de o banco gravar. Confere sem regravar.
+  if(!await spAvdConfirmarPendente())alert('Não foi possível confirmar todo o salvamento. O banco pode ter recebido somente parte dos dados. Os valores editados continuam nesta tela.');
+ }catch(e){console.warn(e);alert('Não foi possível iniciar o salvamento. '+(e?.message||'Confira a avaliação e recarregue antes de tentar novamente.'));}
+ finally{spAvdBusy=false;avdRender();}
 }
 async function avdExcluirDia(){
+ if(spAvdPendente){alert('Confira ou reabra o salvamento pendente antes de excluir o dia.');return;}
+ if(spAvdBusy||avdState.carregando||avdState.erroCarregamento){alert('Aguarde ou recarregue a avaliação antes de continuar.');return;}
+ if(!spAvdDataValida(avdState.data,avdState.referencia)||!avdCatIds().includes(avdState.cat)){alert('Selecione categoria e data válidas da temporada.');return;}
+ const anotacaoAtual=document.getElementById('avd-anotacao');if(anotacaoAtual)avdState.anotacao=anotacaoAtual.value;const jogoAtual=document.getElementById('avd-jogo');if(jogoAtual)avdState.jogo=!!jogoAtual.checked;
+ spAvdBusy=true;avdRender();try{
+
  if(!avdState.cat){ alert('Selecione uma categoria.'); return; }
  if(!confirm('Excluir a avaliação de '+avdBR(avdState.data)+'?')) return;
+ await spAvdConferirVersao();
  const q1=await _supabase.from('avaliacao_diaria_notas').delete().eq('data',avdState.data).eq('categoria',avdState.cat);
  if(q1.error){ alert('Não excluiu as notas.\n'+q1.error.message); return; }
  const q2=await _supabase.from('avaliacao_diaria_dias').delete().eq('data',avdState.data).eq('categoria',avdState.cat);
  if(q2.error){ alert('Não excluiu o dia.\n'+q2.error.message); return; }
  avdState.anotacao='';
  const notas={},anularPse={}; avdAtletas().forEach(a=>{const k=avdChaveId(a.id);notas[k]=3;anularPse[k]=false;}); avdState.notas=notas;avdState.anularPse=anularPse;
- await avdListarDias(); avdRender();
+ await avdListarDias();await avdCarregarDia(); avdRender();
  alert('Dia excluído.');
+
+ }catch(e){console.warn(e);alert('Não foi possível concluir a operação. '+(e?.message||'Confira a avaliação e recarregue antes de tentar novamente.'));}finally{spAvdBusy=false;avdRender();}
 }
 function avdAbrirExtra(){openAtletasExtras();}
 function avdConfirmarExtra(){openAtletasExtras();}
@@ -11237,13 +11830,7 @@ let controlePesoGorduraDir = 'desc';
 let controlePesoSelecaoAberta = false;
 let controlePesoResizeBound = false;
 const CONTROLE_PESO_IDEAL_KEY = '__peso_ideal';
-const CONTROLE_PESO_CATEGORIAS = [
- {id:'sub11',label:'1º Sub 11',anos:['2015','2016','2017','2018']},
- {id:'sub12',label:'Sub 12',anos:['2014']},
- {id:'sub13',label:'Sub 13',anos:['2013']},
- {id:'sub14',label:'Sub 14',anos:['2012']},
- {id:'sub16',label:'Sub 16',anos:['2011','2010','2009']}
-];
+const CONTROLE_PESO_CATEGORIAS = [{id:'sub15',label:'Sub 15',anos:[]},{id:'sub13',label:'Sub 13',anos:[]},{id:'sub12',label:'Sub 12',anos:[]}];
 function normalizarTextoPeso(valor){return String(valor||'').trim().replace(/\s+/g,' ');}
 function valorPesoColunaFlex(row, termos){
  const chave=Object.keys(row||{}).find(k=>termos.some(t=>String(k).toLowerCase().includes(String(t).toLowerCase())));
@@ -11340,7 +11927,7 @@ function htmlDeltaPesoIdeal(pesos,datas){
 }
 function categoriaControlePesoAno(ano){
  const a=String(ano||'');
- return CONTROLE_PESO_CATEGORIAS.find(c=>c.anos.includes(a))||{id:'outros',label:'Outros',anos:[]};
+ return CONTROLE_PESO_CATEGORIAS.find(c=>c.id===spCategoriaAno2027(a))||{id:'outros',label:'Outros',anos:[]};
 }
 async function carregarControlePesoStorage(){
  try{
@@ -11433,7 +12020,7 @@ function abrirControlePesoModal(){
  controlePesoSelecaoAberta=false;
  let m=document.getElementById('controle-peso-modal');
  if(!m){m=document.createElement('div');m.className='escalacao-overlay';m.id='controle-peso-modal';document.body.appendChild(m)}
- const anos=['2009','2010','2011','2012','2013','2014','2015','2016','2017','2018'];
+ const anos=spAnosCadastrados2027(excelData);
  m.innerHTML=`<div class="controle-peso-card"><div class="controle-peso-title"><b>Controle de Peso</b><button onclick="document.getElementById('controle-peso-modal').style.display='none'">×</button></div><div class="controle-peso-top"><div class="controle-peso-acoes"><button type="button" id="btn-toggle-selecao-peso" onclick="toggleSelecaoControlePeso()">Selecionar atletas</button><span id="controle-peso-acoes-selecao" style="display:none"><button type="button" onclick="adicionarSelecionadosControlePeso()">Adicionar selecionados</button><button type="button" onclick="removerSelecionadosControlePeso()">Remover selecionados</button></span><button type="button" onclick="adicionarDataControlePeso()">Adicionar data</button><select id="controle-peso-data-excluir"><option value="">Excluir data...</option>${controlePesoData.datas.map(d=>`<option value="${d.id}">${d.label}</option>`).join('')}</select><button type="button" class="perigo" onclick="excluirDataControlePeso()">Excluir data</button></div></div><div class="controle-peso-layout"><div class="controle-peso-selecao"><input id="controle-peso-busca" placeholder="Buscar atleta..." oninput="renderControlePesoSelecao()"><div class="controle-peso-anos">${anos.map(a=>`<label><input type="checkbox" class="controle-peso-ano" value="${a}" onchange="renderControlePesoSelecao()"> ${a}</label>`).join('')}</div><h4 class="controle-peso-selecao-header"><button type="button" id="peso-sort-padrao" onclick="ordenarControlePesoSelecao('padrao')">Selecionar atletas</button><button type="button" id="peso-sort-gordura" onclick="ordenarControlePesoSelecao('gordura')">% de Gordura</button></h4><div id="controle-peso-lista-selecao"></div></div><div class="controle-peso-tabela-wrap"><h4>Pesagens</h4><div id="controle-peso-tabela"></div></div></div></div>`;
  m.style.display='flex';
  aplicarVisibilidadeSelecaoPeso();
@@ -11626,15 +12213,7 @@ function ajustarLarguraColunaAtletaPeso(){
 }
 
 /* === GALERIA DE FOTOS DOS ATLETAS === */
-function fotosCategoriasConfig(){
- return {
-  sub11:{label:'Sub 11',anos:['2015','2016','2017','2018']},
-  sub12:{label:'Sub 12',anos:['2014']},
-  sub13:{label:'Sub 13',anos:['2013']},
-  sub14:{label:'Sub 14',anos:['2012']},
-  sub16:{label:'Sub 16',anos:['2009','2010','2011']}
- };
-}
+function fotosCategoriasConfig(){return sp2027CategoriasComExtras();}
 
 let fotosFiltrosAno = {};
 function fotosFiltroAtual(catKey){
@@ -11969,7 +12548,7 @@ if (document.readyState === 'loading') {
 /* === MÓDULO PRÉ/PÓS JOGO — consulta somente leitura === */
 const PRE_POS_JOGO_LEGENDA = {1:'Muito fraco',2:'Fraco',3:'Médio',4:'Bom',5:'Muito bom'};
 const PRE_POS_JOGO_COLUNAS_BASE = 'data,nome_completo,nascimento';
-let prePosJogoState = {categoria:'',data:'',rows:[],sort:{key:'nome',dir:'asc'},loading:false,loaded:false,error:'',request:0};
+let prePosJogoState = {referencia:'2027',categoria:'',data:'',rows:[],sort:{key:'nome',dir:'asc'},loading:false,loaded:false,error:'',request:0};
 const PRE_POS_JOGO_CACHE_MS = 60000;
 let prePosJogoCachePorCategoria = new Map();
 
@@ -12004,6 +12583,20 @@ function prePosJogoCategoriaId(valor){
  const id=raw.startsWith('sub')?raw:('sub'+raw);
  return Array.isArray(CAL_TREINO_CATS)&&CAL_TREINO_CATS.some(c=>c.id===id)?id:'';
 }
+// A categoria do questionário é preservada historicamente. Em 2027, Sub 15
+// pode chegar no código legado sub16 do Calendário ou no código sub15.
+function spPrePosCategorias(ref){return String(ref)==='2026'?CAL_TREINO_CATS:CAL_TREINO_CATS_2027;}
+function spPrePosCategoria(valor,ref){
+ const raw=String(valor||'').trim().toLowerCase().normalize('NFD').replace(/[\u0300-\u036f]/g,'').replace(/[^a-z0-9]/g,'');
+ let id=raw.startsWith('sub')?raw:('sub'+raw);
+ if(String(ref)==='2027'&&id==='sub16')id='sub15';
+ return spPrePosCategorias(ref).some(c=>c.id===id)?id:'';
+}
+function spPrePosCodigos(categoria,ref){return String(ref)==='2027'&&categoria==='sub15'?['sub16','sub15']:[categoria];}
+function spPrePosMudarReferencia(ref){
+ if(!['2026','2027'].includes(String(ref)))return;
+ prePosJogoState.request++;prePosJogoState.referencia=String(ref);prePosJogoState.categoria='';prePosJogoState.data='';prePosJogoState.rows=[];prePosJogoState.sort={key:'nome',dir:'asc'};prePosJogoState.loading=false;prePosJogoState.loaded=false;prePosJogoState.error='';prePosJogoRenderizar();
+}
 function prePosJogoMapaCadastro(){
  const mapa=new Map();
  (excelData||[]).forEach(row=>{
@@ -12019,7 +12612,7 @@ function prePosJogoChaveResposta(row){
  const fallback=[String(row?.nome_completo||row?.nomeCompleto||'').trim().toLowerCase(),AE.data(row?.nascimento||row?.data_nascimento||'')].join('||');
  return data+'|'+(atletaKey||fallback);
 }
-async function prePosJogoBuscarRespostas(tipo,categoria){
+async function prePosJogoBuscarRespostas(tipo,categoria,referencia){
  const page=1000,maxRows=100000;
  let from=0,all=[];
  const colunas=PRE_POS_JOGO_COLUNAS_BASE+','+tipo;
@@ -12027,7 +12620,8 @@ async function prePosJogoBuscarRespostas(tipo,categoria){
   const {data,error}=await _supabase.from('portal_respostas_diarias')
    .select(colunas)
    .eq(`${tipo}->>categoria_jogo`,categoria)
-   .order('data',{ascending:false})
+   .gte('data',referencia+'-01-01').lt('data',(Number(referencia)+1)+'-01-01')
+   .order('data',{ascending:false}).order('nome_completo',{ascending:true}).order('nascimento',{ascending:true})
    .range(from,from+page-1);
   if(error)throw error;
   const lote=data||[];all.push(...lote);
@@ -12041,7 +12635,8 @@ function prePosJogoDatasDisponiveis(rows){
  return [...new Set((rows||[]).map(r=>prePosJogoISO(r.data)).filter(Boolean))].sort((a,b)=>b.localeCompare(a));
 }
 async function prePosJogoCarregarCategoria(valor,forcar=false){
- const categoria=prePosJogoCategoriaId(valor);
+ const referencia=prePosJogoState.referencia||'2027';
+ const categoria=spPrePosCategoria(valor,referencia);
  const mesmaCategoria=prePosJogoState.categoria===categoria;
  const dataAnterior=mesmaCategoria?prePosJogoState.data:'';
  const ordenacaoAnterior=mesmaCategoria?(prePosJogoState.sort||{key:'nome',dir:'asc'}):{key:'nome',dir:'asc'};
@@ -12049,7 +12644,8 @@ async function prePosJogoCarregarCategoria(valor,forcar=false){
  prePosJogoState.categoria=categoria;prePosJogoState.data=dataAnterior;prePosJogoState.rows=[];prePosJogoState.sort=ordenacaoAnterior;prePosJogoState.loaded=false;prePosJogoState.error='';prePosJogoState.loading=!!categoria;
  prePosJogoRenderizar();
  if(!categoria){prePosJogoState.loading=false;prePosJogoRenderizar();return;}
- const cache=prePosJogoCachePorCategoria.get(categoria);
+ const chaveCache=referencia+':'+categoria;
+ const cache=prePosJogoCachePorCategoria.get(chaveCache);
  if(!forcar&&cache&&Date.now()-cache.carregadoEm<PRE_POS_JOGO_CACHE_MS){
   prePosJogoState.rows=cache.rows;
   const diasCache=prePosJogoDatasDisponiveis(cache.rows);
@@ -12059,19 +12655,22 @@ async function prePosJogoCarregarCategoria(valor,forcar=false){
  try{
   // Busca em paralelo e filtra no Supabase pela categoria salva no JSON da resposta.
   // Só trafega as colunas do questionário consultado, em vez de baixar todos os jogos.
-  const [preRows,posRows]=await Promise.all([
-   prePosJogoBuscarRespostas('pre_jogo',categoria),
-   prePosJogoBuscarRespostas('pos_jogo',categoria)
-  ]);
+  const codigos=spPrePosCodigos(categoria,referencia);
+  const buscarTipo=async tipo=>(await Promise.all(codigos.map(codigo=>prePosJogoBuscarRespostas(tipo,codigo,referencia)))).flat();
+  const [preRows,posRows]=await Promise.all([buscarTipo('pre_jogo'),buscarTipo('pos_jogo')]);
   if(request!==prePosJogoState.request)return;
   const porIdentidade=new Map();
   const adicionar=(row,tipo)=>{
    const obj=prePosJogoObjeto(row?.[tipo]);
    if(!prePosJogoTemResposta(obj,tipo))return;
-   const data=prePosJogoISO(row?.data);if(!data)return;
+   const data=prePosJogoISO(row?.data);if(!data||data.slice(0,4)!==referencia)return;
    const key=prePosJogoChaveResposta(row);
    let item=porIdentidade.get(key);
    if(!item){item={data,nome_completo:row.nome_completo||row.nomeCompleto||'',nascimento:row.nascimento||row.data_nascimento||'',pre_jogo:{},pos_jogo:{}};porIdentidade.set(key,item);}
+   // Evita sobrescrever silenciosamente duas respostas diferentes do mesmo tipo.
+   if(referencia==='2027'&&categoria==='sub15'&&prePosJogoTemResposta(item[tipo],tipo)&&JSON.stringify(item[tipo])!==JSON.stringify(obj)){
+    const erro=new Error('Respostas duplicadas para o mesmo atleta e dia.');erro.spPrePosDuplicado=true;throw erro;
+   }
    item[tipo]=obj;
   };
   (preRows||[]).forEach(row=>adicionar(row,'pre_jogo'));
@@ -12079,8 +12678,8 @@ async function prePosJogoCarregarCategoria(valor,forcar=false){
   const filtrados=[];
   porIdentidade.forEach(item=>{
    const pre=item.pre_jogo||{},pos=item.pos_jogo||{};
-   const incluirPre=prePosJogoTemResposta(pre,'pre_jogo')&&prePosJogoCategoriaId(pre.categoria_jogo)===categoria;
-   const incluirPos=prePosJogoTemResposta(pos,'pos_jogo')&&prePosJogoCategoriaId(pos.categoria_jogo)===categoria;
+   const incluirPre=prePosJogoTemResposta(pre,'pre_jogo')&&spPrePosCategoria(pre.categoria_jogo,referencia)===categoria;
+   const incluirPos=prePosJogoTemResposta(pos,'pos_jogo')&&spPrePosCategoria(pos.categoria_jogo,referencia)===categoria;
    if(!incluirPre&&!incluirPos)return;
    filtrados.push({...item,pre_jogo:incluirPre?pre:{},pos_jogo:incluirPos?pos:{}});
   });
@@ -12089,12 +12688,12 @@ async function prePosJogoCarregarCategoria(valor,forcar=false){
   const dias=prePosJogoDatasDisponiveis(filtrados);
   prePosJogoState.data=dias.includes(dataAnterior)?dataAnterior:(dias[0]||'');
   prePosJogoState.loaded=true;
-  prePosJogoCachePorCategoria.set(categoria,{rows:filtrados,carregadoEm:Date.now()});
+  prePosJogoCachePorCategoria.set(chaveCache,{rows:filtrados,carregadoEm:Date.now()});
  }catch(error){
   if(request!==prePosJogoState.request)return;
   console.error('Erro ao consultar o relatório Pré/Pós jogo:',error);
   prePosJogoState.rows=[];prePosJogoState.data='';prePosJogoState.loaded=false;
-  prePosJogoState.error='Não foi possível buscar os registros. Verifique a conexão e se as colunas pre_jogo e pos_jogo existem em portal_respostas_diarias.';
+  prePosJogoState.error=error?.spPrePosDuplicado?'Há respostas diferentes para o mesmo atleta e dia. Não foi possível agrupá-las com segurança.':'Não foi possível buscar os registros. Verifique a conexão e se as colunas pre_jogo e pos_jogo existem em portal_respostas_diarias.';
  }finally{
   if(request===prePosJogoState.request){prePosJogoState.loading=false;prePosJogoRenderizar();}
  }
@@ -12168,7 +12767,8 @@ function prePosJogoRenderizarTabela(rows){
 }
 function prePosJogoRenderizar(){
  const modal=document.getElementById('pre-pos-jogo-modal');if(!modal)return;
- const categorias=Array.isArray(CAL_TREINO_CATS)?CAL_TREINO_CATS:[];
+ const referencia=prePosJogoState.referencia||'2027';
+ const categorias=spPrePosCategorias(referencia);
  const dias=prePosJogoDatasDisponiveis(prePosJogoState.rows);
  if(prePosJogoState.data&&!dias.includes(prePosJogoState.data))prePosJogoState.data=dias[0]||'';
  const categoriaLabel=categorias.find(c=>c.id===prePosJogoState.categoria)?.label||'';
@@ -12181,7 +12781,7 @@ function prePosJogoRenderizar(){
  else if(!prePosJogoState.loaded)conteudo='<div class="pre-pos-jogo-status">Aguardando consulta…</div>';
  else if(!dias.length)conteudo='<div class="pre-pos-jogo-status">Não há registros Pré/Pós jogo nesta categoria.</div>';
  else conteudo=`<div class="pre-pos-jogo-resumo"><b>${prePosJogoEscapar(categoriaLabel)}</b><span>${prePosJogoEscapar(prePosJogoDataBR(prePosJogoState.data))}</span><span>${doDia.length} atleta(s) com registro</span></div>${prePosJogoRenderizarTabela(doDia)}`;
- const controles=`<div class="pre-pos-jogo-controles"><label>Categoria<select id="pre-pos-jogo-categoria" onchange="prePosJogoSelecionarCategoria(this.value)"><option value="">Selecione a categoria</option>${categorias.map(c=>`<option value="${prePosJogoEscapar(c.id)}" ${prePosJogoState.categoria===c.id?'selected':''}>${prePosJogoEscapar(c.label)}</option>`).join('')}</select></label><label>Dia<select id="pre-pos-jogo-dia" ${!dias.length||prePosJogoState.loading?'disabled':''} onchange="prePosJogoSelecionarData(this.value)"><option value="">${prePosJogoState.loading?'Carregando dias…':dias.length?'Selecione o dia':prePosJogoState.categoria?'Sem dias com registros':'Escolha uma categoria primeiro'}</option>${dias.map(d=>`<option value="${d}" ${prePosJogoState.data===d?'selected':''}>${prePosJogoEscapar(prePosJogoDataBR(d))}</option>`).join('')}</select></label><button type="button" class="pre-pos-jogo-atualizar" onclick="prePosJogoAtualizar()" ${!prePosJogoState.categoria||prePosJogoState.loading?'disabled':''}>Atualizar</button></div>`;
+ const controles=`<div class="pre-pos-jogo-controles"><label>Ano de referência<select id="pre-pos-jogo-referencia" onchange="spPrePosMudarReferencia(this.value)"><option value="2027" ${referencia==='2027'?'selected':''}>2027</option><option value="2026" ${referencia==='2026'?'selected':''}>2026</option></select></label><label>Categoria<select id="pre-pos-jogo-categoria" onchange="prePosJogoSelecionarCategoria(this.value)"><option value="">Selecione a categoria</option>${categorias.map(c=>`<option value="${prePosJogoEscapar(c.id)}" ${prePosJogoState.categoria===c.id?'selected':''}>${prePosJogoEscapar(c.label)}</option>`).join('')}</select></label><label>Dia<select id="pre-pos-jogo-dia" ${!dias.length||prePosJogoState.loading?'disabled':''} onchange="prePosJogoSelecionarData(this.value)"><option value="">${prePosJogoState.loading?'Carregando dias…':dias.length?'Selecione o dia':prePosJogoState.categoria?'Sem dias com registros':'Escolha uma categoria primeiro'}</option>${dias.map(d=>`<option value="${d}" ${prePosJogoState.data===d?'selected':''}>${prePosJogoEscapar(prePosJogoDataBR(d))}</option>`).join('')}</select></label><button type="button" class="pre-pos-jogo-atualizar" onclick="prePosJogoAtualizar()" ${!prePosJogoState.categoria||prePosJogoState.loading?'disabled':''}>Atualizar</button></div>`;
  modal.innerHTML=`<section class="pre-pos-jogo-card" role="dialog" aria-modal="true" aria-labelledby="pre-pos-jogo-titulo"><header class="pre-pos-jogo-header"><div class="pre-pos-jogo-header-text"><span class="pre-pos-jogo-eyebrow">RELATÓRIO DE JOGO</span><h2 id="pre-pos-jogo-titulo">Pré/Pós jogo</h2><p>Confiança e nervosismo antes do jogo; rendimento depois.</p></div>${controles}<button type="button" class="pre-pos-jogo-fechar" onclick="closePrePosJogoModulo()" aria-label="Fechar">×</button></header><div class="pre-pos-jogo-conteudo" aria-live="polite">${conteudo}</div></section>`;
 }
 function openPrePosJogoModulo(){
@@ -12191,7 +12791,7 @@ function openPrePosJogoModulo(){
   modal.addEventListener('click',event=>{if(event.target===modal)closePrePosJogoModulo();});
   document.body.appendChild(modal);
  }
- prePosJogoState={categoria:'',data:'',rows:[],sort:{key:'nome',dir:'asc'},loading:false,loaded:false,error:'',request:prePosJogoState.request||0};
+ prePosJogoState={referencia:'2027',categoria:'',data:'',rows:[],sort:{key:'nome',dir:'asc'},loading:false,loaded:false,error:'',request:(prePosJogoState.request||0)+1};
  prePosJogoRenderizar();modal.style.display='flex';
 }
 function closePrePosJogoModulo(){
@@ -12257,7 +12857,6 @@ function modernV3EnsureMenu(){
    <button class="nav-btn" onclick="modernV3Action('monitoramento-carga',event)"><span class="mv3-ico">📈</span><span>Monitoramento de Carga</span></button>
     <button class="nav-btn" onclick="modernV3Action('calendario-treino',event)"><span class="mv3-ico">📅</span><span>Calendário de treinos</span></button>
   </div>
-  <button class="nav-btn" onclick="modernV3Action('prosol-academy',event)"><img class="mv3-academy-logo" src="logo_academy.png" alt=""> <span>Prosol Academy</span></button>
   <button class="nav-btn" onclick="modernV3Action('atletas-extras',event)"><span class="mv3-ico">🔀</span><span>Atletas Extras</span></button>`;
  renderIndicadorPreparacaoFisica();
  atualizarIndicadorPreparacaoFisica();
@@ -12751,7 +13350,7 @@ window.onload=function(){
 }
 
 /* === FICHA COMPLETA DO ATLETA — dados reais, períodos e avaliações parciais === */
-let fichaCompletaState = { request:0, ano:'', atletaIndex:null, carregandoFaltas:false, carregandoFicha:false, avdRows:[], avdErro:'', pseErro:'', pseAnularDisponivel:false, faltasPorAtleta:new Map(), faltasTemporadaPorAtleta:new Map() };
+let fichaCompletaState = { request:0, referencia:'2027', ano:'', atletaIndex:null, carregandoFaltas:false, carregandoFicha:false, avdRows:[], avdErro:'', pseErro:'', pseAnularDisponivel:false, faltasPorAtleta:new Map(), faltasTemporadaPorAtleta:new Map() };
 let fichaCompletaRequest = 0;
 const FICHA_COMPLETA_METRICAS = [
  {key:'altura',label:'Altura',unit:'m',decimals:2,grupo:'Antropometria',chart:'antropometria'},
@@ -12779,7 +13378,7 @@ function fichaCompletaDataISO(v){
 }
 function fichaCompletaHojeISO(){const d=new Date();return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;}
 function fichaCompletaDataBR(iso){const m=String(iso||'').match(/^(\d{4})-(\d{2})-(\d{2})/);return m?`${m[3]}/${m[2]}/${m[1]}`:String(iso||'');}
-function fichaCompletaTemporada(){return String(new Date().getFullYear());}
+function fichaCompletaTemporada(){return ['2026','2027'].includes(String(fichaCompletaState?.referencia))?String(fichaCompletaState.referencia):'2027';}
 function fichaCompletaIdentidadeNome(id){return fichaCompletaNomeNorm(id?.nomeCompleto||id?.nome_completo||id?.nome||'');}
 function fichaCompletaIdentidadeNascimento(id){return fichaCompletaDataISO(id?.nascimento||id?.data_nascimento||'');}
 function fichaCompletaChaveAtleta(item){
@@ -12788,11 +13387,11 @@ function fichaCompletaChaveAtleta(item){
  const nasc=fichaCompletaIdentidadeNascimento(id),ano=String(id.ano||item?.ano||'').trim();
  return nome+'||'+(nasc||ano||('linha-'+String(item?.index??'')));
 }
-function fichaCompletaTodosAtletas(){
+function fichaCompletaTodosAtletas(temporada=fichaCompletaTemporada()){
  return (excelData||[]).map((row,index)=>{
   const id=typeof aeIdRow==='function'?aeIdRow(row):{};
   const anoFisico=(AE.estado?.ready&&id.nomeCompleto&&id.nascimento?AE.ano(id,'fisico'):'')||String(id.ano||relatoriosAnoAtleta(row)||'').trim();
-  const cat=AE.categoriaAno(anoFisico);
+  const cat=spCategoriaPorReferencia(anoFisico,temporada);
   const item={row,index,id,ano:String(anoFisico||'').trim(),categoria:cat,key:''};item.key=fichaCompletaChaveAtleta(item);return item;
  }).filter(a=>fichaCompletaIdentidadeNome(a.id));
 }
@@ -12829,8 +13428,8 @@ function fichaCompletaNotaAVD(r){
  if(bruto==='X'||bruto==='DM'||bruto==='NC'||bruto==='')return null;
  const n=Number(bruto);return Number.isFinite(n)?n:null;
 }
-function fichaCompletaConsolidarAVD(rows,atletas){
- const idx=fichaCompletaIndexarAtletas(atletas),catPreferida=new Map((atletas||[]).map(a=>[a.key,AE.categoria(a.id,'avd')||'']));
+function fichaCompletaConsolidarAVD(rows,atletas,temporada=fichaCompletaTemporada()){
+ const idx=fichaCompletaIndexarAtletas(atletas),catPreferida=new Map((atletas||[]).map(a=>[a.key,fichaCompletaCategoriaModulo(a,'avd',temporada)||'']));
  const escolhidas=new Map();
  (rows||[]).forEach(r=>{
   const key=fichaCompletaResolverAtletaKey(r,atletas,idx),dia=fichaCompletaDataISO(r.data);if(!key||!dia)return;
@@ -12843,7 +13442,7 @@ function fichaCompletaConsolidarAVD(rows,atletas){
  const faltas=new Map(),faltasTemporada=new Map();
  porAtleta.forEach((list,key)=>{
   faltas.set(key,list.filter(item=>fichaCompletaNotaAVD(item.row)===0).length);
-  faltasTemporada.set(key,list.filter(item=>item.dia.slice(0,4)===fichaCompletaTemporada()&&fichaCompletaNotaAVD(item.row)===0).length);
+  faltasTemporada.set(key,list.filter(item=>item.dia.slice(0,4)===String(temporada)&&fichaCompletaNotaAVD(item.row)===0).length);
  });
  return {porAtleta,faltas,faltasTemporada};
 }
@@ -12855,7 +13454,7 @@ function fichaCompletaModal(){
 async function openFichaCompleta(){
  if(!await aeExigir())return;
  const modal=fichaCompletaModal(),request=++fichaCompletaRequest;
- fichaCompletaState={request,ano:'',atletaIndex:null,carregandoFaltas:true,carregandoFicha:false,avdRows:[],avdErro:'',pseErro:'',pseAnularDisponivel:false,faltasPorAtleta:new Map(),faltasTemporadaPorAtleta:new Map()};
+ fichaCompletaState={request,referencia:'2027',ano:'',atletaIndex:null,carregandoFaltas:true,carregandoFicha:false,avdRows:[],avdErro:'',pseErro:'',pseAnularDisponivel:false,faltasPorAtleta:new Map(),faltasTemporadaPorAtleta:new Map()};
  modal.style.display='flex';fichaCompletaRenderizarModal();
  const checkPromise=_supabase.from('avaliacao_diaria_notas').select('anular_pse').limit(1);
  const rowsPromise=aeAvdLerTabela('avaliacao_diaria_notas','','');
@@ -12889,7 +13488,7 @@ function fichaCompletaRenderizarModal(){
  const todos=fichaCompletaTodosAtletas(),anos=[...new Set(todos.map(a=>a.ano).filter(Boolean))].sort((a,b)=>Number(a)-Number(b));
  const porAno=fichaCompletaState.ano?todos.filter(a=>a.ano===fichaCompletaState.ano).sort((a,b)=>String(a.id.apelido||a.id.nomeCompleto).localeCompare(String(b.id.apelido||b.id.nomeCompleto),'pt-BR',{sensitivity:'base'})):[];
  const temporada=fichaCompletaTemporada();
- const optionsAno=anos.map(ano=>{const cat=AE.categoriaAno(ano),label=cat?(AE.categorias[cat]?.label||cat):'Categoria não mapeada';return `<option value="${fichaCompletaEsc(ano)}" ${fichaCompletaState.ano===ano?'selected':''}>${fichaCompletaEsc(label)} · Ano ${fichaCompletaEsc(ano)}</option>`;}).join('');
+ const optionsAno=anos.map(ano=>{const cat=spCategoriaPorReferencia(ano,temporada),cats=fichaCompletaCategoriasReferencia(temporada),label=cat?(cats[cat]?.label||cat):'Categoria não mapeada';return `<option value="${fichaCompletaEsc(ano)}" ${fichaCompletaState.ano===ano?'selected':''}>${fichaCompletaEsc(label)} · Ano ${fichaCompletaEsc(ano)}</option>`;}).join('');
  const optionsAtleta=porAno.map(a=>{
   const apelido=String(a.id.apelido||a.id.nomeCompleto||'Atleta'),nome=String(a.id.nomeCompleto||'');
   const falta=fichaCompletaState.carregandoFaltas?'carregando…':(fichaCompletaState.avdErro?'—':`${fichaCompletaState.faltasPorAtleta.get(a.key)??0} total · ${fichaCompletaState.faltasTemporadaPorAtleta.get(a.key)??0} em ${temporada}`);
@@ -12899,9 +13498,9 @@ function fichaCompletaRenderizarModal(){
  const estadoFaltas=fichaCompletaState.carregandoFaltas?`<div class="fc-status">Buscando os registros de faltas da Avaliação Diária…</div>`:(fichaCompletaState.avdErro?`<div class="fc-status fc-status-warn">${fichaCompletaEsc(fichaCompletaState.avdErro)} A ficha poderá ser gerada, mas os dados de faltas e nota do treinador podem ficar indisponíveis.</div>`:'');
  const estadoPse=!fichaCompletaState.carregandoFaltas&&fichaCompletaState.pseErro?`<div class="fc-status fc-status-warn">${fichaCompletaEsc(fichaCompletaState.pseErro)} A média de PSE será omitida para não misturar respostas anuladas.</div>`:'';
  const carregando=fichaCompletaState.carregandoFicha?'<div class="fc-generating"><span class="fc-spinner"></span><span>Montando a ficha com os dados disponíveis…</span></div>':'';
- modal.innerHTML=`<section class="ficha-completa-dialog" role="dialog" aria-modal="true" aria-labelledby="ficha-completa-modal-title"><header class="fc-modal-head"><div><span class="fc-eyebrow">GESTÃO DO ATLETA</span><h2 id="ficha-completa-modal-title">Ficha Completa</h2><p>Escolha o ano/categoria, selecione o atleta e gere o relatório com os dados cadastrados.</p></div><button class="fc-modal-close" type="button" onclick="fichaCompletaFechar()" aria-label="Fechar">×</button></header><div class="fc-modal-body">${estadoFaltas}${estadoPse}<label class="fc-field"><span>1. Ano / categoria</span><select id="fc-selecao-ano" onchange="fichaCompletaSelecionarAno(this.value)" ${fichaCompletaState.carregandoFicha?'disabled':''}><option value="">Selecione o ano/categoria</option>${optionsAno}</select></label><label class="fc-field"><span>2. Atleta <small>— as faltas da temporada aparecem ao lado do nome</small></span><select id="fc-selecao-atleta" onchange="fichaCompletaSelecionarAtleta(this.value)" ${!fichaCompletaState.ano||fichaCompletaState.carregandoFaltas||fichaCompletaState.carregandoFicha?'disabled':''}><option value="">${!fichaCompletaState.ano?'Escolha primeiro o ano/categoria':porAno.length?'Selecione um atleta':'Nenhum atleta encontrado neste ano'}</option>${optionsAtleta}</select></label><div class="fc-modal-foot"><span>Período dos indicadores da temporada: 01/01/${temporada} até ${fichaCompletaDataBR(fichaCompletaHojeISO())}.</span><button type="button" class="fc-generate-btn" onclick="fichaCompletaGerar()" ${fichaCompletaState.atletaIndex===null||fichaCompletaState.carregandoFaltas||fichaCompletaState.carregandoFicha?'disabled':''}>${fichaCompletaState.carregandoFicha?'Gerando…':'Gerar ficha'}</button></div>${carregando}</div></section>`;
+ modal.innerHTML=`<section class="ficha-completa-dialog" role="dialog" aria-modal="true" aria-labelledby="ficha-completa-modal-title"><header class="fc-modal-head"><div><span class="fc-eyebrow">GESTÃO DO ATLETA</span><h2 id="ficha-completa-modal-title">Ficha Completa</h2><p>Escolha o ano/categoria, selecione o atleta e gere o relatório com os dados cadastrados.</p></div><button class="fc-modal-close" type="button" onclick="fichaCompletaFechar()" aria-label="Fechar">×</button></header><div class="fc-modal-body">${estadoFaltas}${estadoPse}<label class="fc-field"><span>1. Ano de referência</span><select id="fc-referencia" onchange="fichaCompletaSelecionarReferencia(this.value)" ${fichaCompletaState.carregandoFicha?'disabled':''}><option value="2027" ${temporada==='2027'?'selected':''}>2027</option><option value="2026" ${temporada==='2026'?'selected':''}>2026</option></select></label><label class="fc-field"><span>2. Ano / categoria</span><select id="fc-selecao-ano" onchange="fichaCompletaSelecionarAno(this.value)" ${fichaCompletaState.carregandoFicha?'disabled':''}><option value="">Selecione o ano/categoria</option>${optionsAno}</select></label><label class="fc-field"><span>3. Atleta <small>— as faltas da temporada aparecem ao lado do nome</small></span><select id="fc-selecao-atleta" onchange="fichaCompletaSelecionarAtleta(this.value)" ${!fichaCompletaState.ano||fichaCompletaState.carregandoFaltas||fichaCompletaState.carregandoFicha?'disabled':''}><option value="">${!fichaCompletaState.ano?'Escolha primeiro o ano/categoria':porAno.length?'Selecione um atleta':'Nenhum atleta encontrado neste ano'}</option>${optionsAtleta}</select></label><div class="fc-modal-foot"><span>Período dos indicadores da temporada: 01/01/${temporada} até ${fichaCompletaDataBR(fichaCompletaDataPeriodo(temporada).fim)}.</span><button type="button" class="fc-generate-btn" onclick="fichaCompletaGerar()" ${fichaCompletaState.atletaIndex===null||fichaCompletaState.carregandoFaltas||fichaCompletaState.carregandoFicha?'disabled':''}>${fichaCompletaState.carregandoFicha?'Gerando…':'Gerar ficha'}</button></div>${carregando}</div></section>`;
 }
-function fichaCompletaDataPeriodo(ano){return {inicio:`${ano}-01-01`,fim:fichaCompletaHojeISO()};}
+function fichaCompletaDataPeriodo(ano){const inicio=`${ano}-01-01`,fimAno=`${ano}-12-31`,hoje=fichaCompletaHojeISO();return {inicio,fim:hoje>=inicio&&hoje<=fimAno?hoje:fimAno};}
 async function fichaCompletaFetchPortal(atletas,periodo,colunas){
  const nomes=[...new Set((atletas||[]).map(a=>String(a.id?.nomeCompleto||'').trim()).filter(Boolean))];if(!nomes.length)return [];
  const page=1000,maxRows=100000;let from=0,all=[];
@@ -12914,15 +13513,18 @@ async function fichaCompletaFetchPortal(atletas,periodo,colunas){
 async function fichaCompletaBuscarJogos(atleta,temporada){
  const page=1000,maxRows=100000;let from=0,rows=[];
  while(true){
-  const {data,error}=await _supabase.from('jogos').select('nome,dados').order('nome',{ascending:true}).range(from,from+page-1);
+  const {data,error}=await _supabase.from('jogos').select('professor,nome,dados').order('nome',{ascending:true}).range(from,from+page-1);
   if(error)throw error;const chunk=data||[];rows.push(...chunk);if(chunk.length<page)break;from+=page;if(from>=maxRows)throw new Error('A consulta de jogos excedeu o limite de 100.000 registros.');
  }
  const stats={jogos:0,vitorias:0,empates:0,derrotas:0,minutos:0,gols:0,amarelo:0,vermelho:0};
  rows.forEach(j=>{
+  const chave2027=String(j?.professor||'').startsWith('2027::');
+  if((String(temporada)==='2027')!==chave2027)return;
   let d=j?.dados||{};if(typeof d==='string'){try{d=JSON.parse(d);}catch(e){d={};}}
   let data=fichaCompletaDataISO(d.data_iso||d.data||'');
   if(!data){const m=String(j?.nome||'').match(/(\d{2})\/(\d{2})\/(\d{4})/);if(m)data=`${m[3]}-${m[2]}-${m[1]}`;}
-  if(!data||data.slice(0,4)!==String(temporada))return;
+  const periodoJogo=fichaCompletaDataPeriodo(temporada);
+  if(!data||data.slice(0,4)!==String(temporada)||data<periodoJogo.inicio||data>periodoJogo.fim)return;
   const jogador=(d.atletas||[]).find(a=>fichaCompletaMesmoAtleta(atleta,a));if(!jogador)return;
   const minutos=parseInt(jogador.minutos||0,10)||0;if(minutos<=0)return;
   stats.jogos++;stats.minutos+=minutos;stats.gols+=parseInt(jogador.gols||0,10)||0;stats.amarelo+=parseInt(jogador.amarelo||0,10)||0;stats.vermelho+=parseInt(jogador.vermelho||0,10)||0;
@@ -12962,7 +13564,7 @@ function fichaCompletaPsrPse(atleta,roster,rows,anulacoes,anularDisponivel,tempo
  const ownerRows=(rows||[]).filter(r=>fichaCompletaMesmoAtleta(atleta,r)&&String(fichaCompletaDataISO(r.data)).slice(0,4)===String(temporada));
  const psr=fichaCompletaMedia(ownerRows.map(r=>rppNotaPsrNum(r)).filter(v=>v!==null&&Number.isFinite(v)));
  const pseOwner=anularDisponivel?fichaCompletaMedia(ownerRows.filter(r=>!fichaCompletaPseAnulado(r,anulacoes)).map(r=>rppNotaPseNum(r)).filter(v=>v!==null&&Number.isFinite(v))):null;
- const cat=AE.categoria(atleta.id,'pse')||AE.categoriaAno(atleta.ano),rawGroup=cat?aeAtletasCat(cat,'pse'):[];
+ const cat=fichaCompletaCategoriaModulo(atleta,'pse',temporada),rawGroup=fichaCompletaRosterCategoria(cat,'pse',temporada);
  const roleTarget=rppAtletaEhGoleiro(atleta),group=rawGroup.slice();
  if(!group.some(a=>fichaCompletaMesmoAtleta(atleta,a)))group.push(atleta);
  const sameRole=group.filter(a=>rppAtletaEhGoleiro(a)===roleTarget);
@@ -12976,7 +13578,7 @@ function fichaCompletaPsrPse(atleta,roster,rows,anulacoes,anularDisponivel,tempo
  });
  const mediaGrupo=anularDisponivel?fichaCompletaMedia([...groupRows.values()].map(x=>x.val)):null;
  const papel=roleTarget?'goleiros':'atletas de linha';
- return {psr,pse:pseOwner,mediaPseGrupo:mediaGrupo,papel,grupoCategoria:AE.categorias[cat]?.label||'',tamanhoGrupo:sameRole.length,anularDisponivel};
+ return {psr,pse:pseOwner,mediaPseGrupo:mediaGrupo,papel,grupoCategoria:fichaCompletaCategoriasReferencia(temporada)[cat]?.label||'',tamanhoGrupo:sameRole.length,anularDisponivel};
 }
 function fichaCompletaPrePos(rows,atleta,temporada){
  const porDiaCategoria=new Map();
@@ -12996,8 +13598,8 @@ function fichaCompletaPrePos(rows,atleta,temporada){
  return {confianca:fichaCompletaMedia(conf),nervosismo:fichaCompletaMedia(nerv),rendimento:fichaCompletaMedia(rendimento),jogos:itens.length};
 }
 function fichaCompletaAVDMediaCategoriaMensal(atleta,avdPorAtleta,temporada){
- const id=atleta?.id||{},categoria=(typeof AE!=='undefined'&&AE.categoria?AE.categoria(id,'avd'):'')||(typeof AE!=='undefined'&&AE.categoriaAno?AE.categoriaAno(id.ano||atleta?.ano||''):'');
- const roster=categoria&&typeof aeAtletasCat==='function'?aeAtletasCat(categoria,'avd'):[];
+ const categoria=fichaCompletaCategoriaModulo(atleta,'avd',temporada);
+ const roster=fichaCompletaRosterCategoria(categoria,'avd',temporada);
  const membros=new Map();
  (roster||[]).forEach(item=>{const key=item?.key||fichaCompletaChaveAtleta(item);if(key)membros.set(key,item);});
  const propriaKey=atleta?.key||fichaCompletaChaveAtleta(atleta);if(propriaKey&&!membros.has(propriaKey))membros.set(propriaKey,atleta);
@@ -13140,7 +13742,7 @@ function fichaCompletaBuildReport(payload){
  const foto=String(relatoriosValorColunaFlex(row,['foto'])||fotosFallbackAtleta(row)||'camiseta_linha.png');
  const pos1=atletasPosicaoPrimaria(row)||'—',pos2=atletasPosicaoSecundaria(row)||'';
  const nasc=convertExcelDate(relatoriosValorColunaFlex(row,['data de nascimento','nascimento'])||'')||'—';
- const catLabel=AE.categorias[atleta.categoria]?.label||'Categoria não mapeada';
+ const catLabel=fichaCompletaCategoriasReferencia(season)[atleta.categoria]?.label||'Categoria não mapeada';
  const idade=nasc!=='—'?calcularIdadeAvaliacao(nasc,fichaCompletaDataBR(fichaCompletaHojeISO())):'';
  const basic=`<header class="fc-profile"><div class="fc-photo"><img src="${fichaCompletaEsc(foto)}" onerror="this.onerror=null;this.src='${fichaCompletaEsc(fotosFallbackAtleta(row)||'camiseta_linha.png')}'" alt="Foto de ${fichaCompletaEsc(nome)}"></div><div class="fc-profile-info"><span class="fc-kicker">CFA PROSOL · FICHA INDIVIDUAL DO ATLETA</span><h2>${fichaCompletaEsc(apelido)}</h2><p>${fichaCompletaEsc(nome)}</p><div class="fc-profile-facts"><span>Nasc. ${fichaCompletaEsc(nasc)}</span>${idade?`<span>${fichaCompletaEsc(idade)} anos (aprox.)</span>`:''}<span>${fichaCompletaEsc(pos1)}${pos2?` / ${fichaCompletaEsc(pos2)}`:''}</span></div></div><div class="fc-category-badge"><strong>${fichaCompletaEsc(catLabel)}</strong><small>Ano ${fichaCompletaEsc(atleta.ano||'—')}</small></div></header>`;
  const alerts=warnings.length?`<aside class="fc-warnings"><strong>Dados parciais</strong><ul>${warnings.map(w=>`<li>${fichaCompletaEsc(w)}</li>`).join('')}</ul></aside>`:'';
@@ -13223,9 +13825,9 @@ body.fc-print-fit .fc-actions,body.fc-print-fit .fc-print-actions{display:none!i
 </style></head><body><div class="fc-document"><section class="fc-print-page fc-print-page-one"><div class="fc-page"><div class="fc-topbar"><div><strong>CFA PROSOL</strong><span> · Temporada ${fichaCompletaEsc(seasonLabel)}</span></div><div class="fc-actions"><button type="button" onclick="imprimirFichaCompleta()">Imprimir / Salvar em PDF</button></div></div><section class="fc-hero"><span class="fc-kicker">CFA PROSOL · FICHA COMPLETA DO ATLETA</span><div class="fc-hero-title"><img class="fc-hero-logo" src="logo.png" alt="Logo CFA Prosol"><h1>DESENVOLVIMENTO ESPORTIVO</h1></div><p>Dados do cadastro, avaliações e registros disponíveis · Temporada ${fichaCompletaEsc(season)}</p></section>${basic}${alerts}${pageOneSections||'<section class="fc-section"><div class="fc-empty-note">Ainda não há registros complementares para este atleta neste período. A ficha foi gerada sem interromper o processo.</div></section>'}</div></section><section class="fc-print-page fc-print-page-two"><div class="fc-page">${pageTwoSections}<footer class="fc-footer"><span>Ficha gerada em ${fichaCompletaEsc(fichaCompletaDataBR(fichaCompletaHojeISO()))} · Dados do sistema CFA Prosol.</span><span>As seções sem registros foram omitidas.</span></footer></div></section></div><script>function ajustarFichaImpressao(){var body=document.body;if(body.classList.contains('fc-print-fit'))return;body.classList.add('fc-print-fit');var maxW=202*96/25.4,maxH=289*96/25.4;document.querySelectorAll('.fc-print-page').forEach(function(wrapper){var page=wrapper.querySelector('.fc-page');if(!page)return;page.style.zoom='';var box=page.getBoundingClientRect(),naturalW=Math.max(page.scrollWidth,box.width),naturalH=Math.max(page.scrollHeight,box.height),zoom=Math.min(1,maxW/naturalW,maxH/naturalH);if(!Number.isFinite(zoom)||zoom<=0)zoom=1;page.style.zoom=String(zoom);});}function restaurarFichaVisual(){document.body.classList.remove('fc-print-fit');document.querySelectorAll('.fc-print-page .fc-page').forEach(function(page){page.style.zoom='';});}window.addEventListener('beforeprint',ajustarFichaImpressao);window.addEventListener('afterprint',restaurarFichaVisual);function imprimirFichaCompleta(){ajustarFichaImpressao();setTimeout(function(){window.print();if(!window.matchMedia('(print)').matches)setTimeout(restaurarFichaVisual,250);},100)};<\/script></body></html>`
 }
 // Fonte única para a ficha completa, usada em Gestão e também na aba Atletas.
-async function fichaCompletaMontarRelatorio(atleta,avdState){
-  const temporada=fichaCompletaTemporada(),periodo=fichaCompletaDataPeriodo(temporada),warnings=[];
-  const pseCat=AE.categoria(atleta.id,'pse')||AE.categoriaAno(atleta.ano),pseRoster=pseCat?aeAtletasCat(pseCat,'pse'):[];
+async function fichaCompletaMontarRelatorio(atleta,avdState,temporada=fichaCompletaTemporada()){
+  const periodo=fichaCompletaDataPeriodo(temporada),warnings=[];
+  const pseCat=fichaCompletaCategoriaModulo(atleta,'pse',temporada),pseRoster=fichaCompletaRosterCategoria(pseCat,'pse',temporada);
   if(!pseRoster.some(a=>fichaCompletaMesmoAtleta(atleta,a)))pseRoster.push(atleta);
   const [jogosResult,portalResult,prePosResult]=await Promise.allSettled([
    fichaCompletaBuscarJogos(atleta,temporada),
@@ -13236,7 +13838,7 @@ async function fichaCompletaMontarRelatorio(atleta,avdState){
   if(jogosResult.status==='fulfilled')games=jogosResult.value;else{console.warn('Ficha Completa: jogos indisponíveis',jogosResult.reason);warnings.push('Não foi possível carregar os jogos da temporada.');}
   if(portalResult.status==='fulfilled')portalRows=portalResult.value||[];else{console.warn('Ficha Completa: PSR/PSE indisponíveis',portalResult.reason);warnings.push('Não foi possível carregar as respostas PSR/PSE.');}
   if(prePosResult.status==='fulfilled')prePosRows=prePosResult.value||[];else{console.warn('Ficha Completa: Pré/Pós indisponível',prePosResult.reason);warnings.push('Não foi possível carregar os dados Pré/Pós jogo.');}
-  const avdAggregate=fichaCompletaConsolidarAVD(avdState.avdRows||[],fichaCompletaTodosAtletas());
+  const avdAggregate=fichaCompletaConsolidarAVD(avdState.avdRows||[],fichaCompletaTodosAtletas(temporada),temporada);
   const avd=fichaCompletaAVDTemporada(atleta,avdAggregate.porAtleta,temporada);
   if(avdState.avdErro)warnings.push('A Avaliação Diária não pôde ser lida por completo; faltas e notas do treinador podem não aparecer.');
   const anulacoes=fichaCompletaConstruirAnulacoes(avdState.avdRows||[]);
@@ -13295,19 +13897,40 @@ function modernV3BuildHome(){
  home.dataset.modernV3Home='1';
  home.innerHTML=`<div class="modern-v3-dashboard">
   <section class="modern-v3-hero">
-   <div><h1>CFA Prosol</h1><p>Gestão completa de atletas, performance, jogos, convocações e relatórios</p><div class="modern-v3-hero-reports"><button onclick="modernV3Action('relatorio-fisico',event)"><i>📊</i><strong>Relatório Físico</strong></button><button onclick="modernV3Action('trabalho-diario',event)"><i>📄</i><strong>Trabalho Diário</strong></button><button onclick="modernV3Action('planejamento',event)"><i>🗓️</i><strong>Planejamento</strong></button><button onclick="modernV3Action('psr',event)"><i>💚</i><strong>PSR</strong></button><button onclick="modernV3Action('pse',event)"><i>🔥</i><strong>PSE</strong></button><button onclick="modernV3Action('avaliacao-diaria',event)"><i>✅</i><strong>Avaliação Diária</strong></button><button onclick="modernV3Action('goleiros',event)"><i>🧤</i><strong>Goleiros</strong></button><button data-prep-alert="1" onclick="modernV3Action('preparacao-fisica',event)"><i>🩺</i><strong>Preparação Física</strong></button><button onclick="modernV3Action('monitoramento-carga',event)"><i>📈</i><strong>Monitoramento</strong></button><button onclick="modernV3Action('calendario-treino',event)"><i>📅</i><strong>Calendário</strong></button></div></div>
+   <div><h1>CFA Prosol</h1><p>Gestão completa de atletas, performance, jogos, convocações e relatórios</p>
+    <div class="modern-v3-hero-reports">
+     <button onclick="modernV3Navigate('atletas',event)"><i>👥</i><strong>Atletas</strong></button>
+     <button onclick="modernV3Navigate('convocacao',event)"><i>📋</i><strong>Convocação</strong></button>
+     <button onclick="modernV3Navigate('testes',event)"><i>🏃</i><strong>Testes Físicos</strong></button>
+     <button onclick="modernV3Navigate('prancheta',event)"><i>📐</i><strong>Prancheta</strong></button>
+     <button onclick="modernV3Action('criacao-treino',event)"><i>📝</i><strong>Criação de Treinos</strong></button>
+     <button onclick="modernV3Action('planejamento',event)"><i>🗓️</i><strong>Planejamento</strong></button>
+     <button onclick="modernV3Action('trabalho-diario',event)"><i>📄</i><strong>Trabalho Diário</strong></button>
+     <button data-prep-alert="1" onclick="modernV3Action('preparacao-fisica',event)"><i>🩺</i><strong>Preparação Física</strong></button>
+     <button onclick="modernV3Action('goleiros',event)"><i>🧤</i><strong>Goleiros</strong></button>
+     <button onclick="modernV3Action('avaliacao-diaria',event)"><i>✅</i><strong>Avaliação Diária</strong></button>
+    </div>
+   </div>
    <img src="logo.png" alt="CFA Prosol">
   </section>
-  <h3 class="modern-v3-block-title">Módulos principais</h3>
+  <section aria-labelledby="sp-inicio-relatorios-titulo" style="border:1px solid rgba(247,201,72,.75);border-radius:24px;background:rgba(255,255,255,.72);padding:20px 22px;box-shadow:0 16px 42px rgba(15,23,42,.07)">
+   <h3 id="sp-inicio-relatorios-titulo" class="modern-v3-block-title" style="margin:0">Relatórios</h3>
+   <div class="modern-v3-hero-reports" style="max-width:none;margin-top:14px">
+    <button onclick="modernV3Action('relatorio-fisico',event)"><i>📊</i><strong>Relatório Físico</strong></button>
+    <button onclick="modernV3Action('monitoramento-carga',event)"><i>📈</i><strong>Monitoramento</strong></button>
+    <button onclick="modernV3Action('psr',event)"><i>💚</i><strong>PSR</strong></button>
+    <button onclick="modernV3Action('pse',event)"><i>🔥</i><strong>PSE</strong></button>
+    <button onclick="modernV3Action('ficha-completa',event)"><i>📄</i><strong>Ficha Completa</strong></button>
+   </div>
+  </section>
+  <h3 class="modern-v3-block-title">Módulos</h3>
   <div class="modern-v3-grid">
-   <button onclick="modernV3Navigate('atletas',event)"><i>👥</i><strong>Atletas</strong><small>Ficha, posições, edição e anotações.</small></button>
-   <button onclick="modernV3Navigate('convocacao',event)"><i>📋</i><strong>Convocação</strong><small>Lista, campo e controle de convocados.</small></button>
    <button onclick="modernV3Navigate('jogos',event)"><i>⚽</i><strong>Jogos</strong><small>Jogos, estatísticas e relatórios.</small></button>
-   <button onclick="modernV3Navigate('testes',event)"><i>🏃</i><strong>Testes físicos</strong><small>Avaliações físicas, dados e grupos.</small></button>
    <button onclick="modernV3Action('fotos',event)"><i>📸</i><strong>Fotos</strong><small>Galeria e fotos dos atletas.</small></button>
-   <button onclick="modernV3Navigate('prancheta',event)"><i>📐</i><strong>Prancheta</strong><small>Organização tática virtual.</small></button>
-   <button onclick="modernV3Action('criacao-treino',event)"><i>📝</i><strong>Criação de treinos</strong><small>Planilha editável e PDF.</small></button>
-   <button class="mv3-academy-card" onclick="modernV3Action('prosol-academy',event)"><i class="mv3-academy-ico"><img src="logo_academy.png" alt=""></i><strong>Prosol Academy</strong><small>Academy - Atletas e chamadas</small></button>
+   <button onclick="modernV3Navigate('convocacao-manual',event)"><i>✍️</i><strong>Convocação Manual</strong><small>Organização manual dos convocados.</small></button>
+   <button onclick="modernV3Action('pre-pos-jogo',event)"><i>📊</i><strong>Pré/Pós Jogo</strong><small>Informações dos jogos.</small></button>
+   <button onclick="modernV3Action('coordenacao',event)"><i>📋</i><strong>Coordenação</strong><small>Atividades e registros da coordenação.</small></button>
+   <button onclick="modernV3Action('calendario-treino',event)"><i>📅</i><strong>Calendário</strong><small>Calendário de treinos.</small></button>
    <button onclick="modernV3Action('atletas-extras',event)"><i>🔀</i><strong>Atletas Extras</strong><small>Ano de participação por módulo.</small></button>
   </div>
  </div>`;
@@ -13356,7 +13979,8 @@ if(document.readyState==='loading'){
 /* Atletas Extras — fonte única Supabase, compartilhada pelo sistema e portal SITE. */
 /* Atletas Extras — fonte única Supabase, compartilhada pelo sistema e portal SITE. */
 function criarRegistroAtletasExtras(cliente){
- const categorias={sub11:{label:'Sub 11',anos:['2015','2016','2017','2018']},sub12:{label:'Sub 12',anos:['2014']},sub13:{label:'Sub 13',anos:['2013']},sub16:{label:'Sub 16',anos:['2009','2010','2011','2012']}};
+ // A classificação atual de Extras segue 2027; o histórico usa referência explícita por temporada.
+ const categorias=spCategorias2027([]);
  const modulos={trabalho:'Trabalho Diário',planejamento:'Planejamento Semanal',psr:'PSR',pse:'PSE',avd:'Avaliação Diária',fisico:'Relatório Físico',monitoramento:'Monitoramento',calendario:'Calendário (liberação do Portal)',testes:'Testes Físicos'};
  const estado={rows:[],map:new Map(),ready:false,error:'',loadedAt:0,promise:null};
  const listeners=new Set();
@@ -13370,7 +13994,7 @@ function criarRegistroAtletasExtras(cliente){
  }
  function identidade(v){const a=v&&v.id&&typeof v.id==='object'?v.id:(v||{});return {nomeCompleto:a.nomeCompleto||a.nome_completo||'',nascimento:a.nascimento||a.data_nascimento||'',ano:String(a.ano||''),apelido:a.apelido||''};}
  function key(v){const a=identidade(v),n=nome(a.nomeCompleto),d=data(a.nascimento);return n&&d?n+'||'+d:'';}
- function categoriaAno(ano){return Object.keys(categorias).find(c=>categorias[c].anos.includes(String(ano)))||'';}
+ function categoriaAno(ano){return spCategoriaAno2027(ano)||'';}
  function origem(v){return categoriaAno(identidade(v).ano);}
  function vinculo(v){return estado.map.get(key(v))||null;}
  function ano(v,modulo){if(!estado.ready)return '';const r=vinculo(v);return r&&r[modulo]===true?String(r.ano_destino):identidade(v).ano;}
@@ -13440,9 +14064,9 @@ function aeRender(){
  const m=document.getElementById('ae-modal');if(!m||m.style.display==='none')return;
  const modulos=AE.modulos,todos=trabalhoTodosAtletas();
  const options=todos.filter(a=>AE.key(a.id)&&(!AE.vinculo(a.id)||aeEditor?.editKey===AE.key(a.id))).map(a=>{const key=AE.key(a.id),selected=aeEditor?.keys.includes(key);return '<tr class="ae-pick-row'+(selected?' ae-picked':'')+'" data-ae-search="'+aeEsc(AE.nome([a.id.apelido,a.id.ano,a.id.nomeCompleto].join(' ')))+'" onclick="aeAlternarLinha(this,event)"><td><input type="checkbox" value="'+aeEsc(key)+'" aria-label="Selecionar '+aeEsc(a.id.apelido||a.id.nomeCompleto)+' — '+aeEsc(a.id.ano)+' — '+aeEsc(a.id.nomeCompleto)+'" '+(selected?'checked ':'')+(aeEditor?.editKey?'disabled ':'')+'onchange="aeSelecionarOpcao(this)"></td><td>'+aeEsc(a.id.apelido||a.id.nomeCompleto)+'</td><td>'+aeEsc(a.id.ano)+'</td><td>'+aeEsc(a.id.nomeCompleto)+'</td></tr>';}).join('');
- const form=aeEditor?`<section class="ae-form"><h3>${aeEditor.editKey?'Editar ano e opções':'Adicionar atletas'}</h3><div class="ae-picker"><label for="ae-search">Atleta(s)</label><input id="ae-search" placeholder="Buscar por apelido, ano ou nome completo" oninput="aeFiltrarOpcoes(this.value)"><div class="ae-picker-scroll" tabindex="0" role="region" aria-label="Lista de atletas"><table id="ae-athletes" class="ae-picker-table"><colgroup><col class="ae-col-check"><col class="ae-col-apelido"><col class="ae-col-ano"><col></colgroup><thead><tr><th scope="col"><span class="ae-sr-only">Selecionar</span></th><th scope="col">Apelido</th><th scope="col">Ano</th><th scope="col">Nome completo</th></tr></thead><tbody>${options}</tbody></table></div><p id="ae-no-matches" ${options?'hidden':''}>Nenhum atleta encontrado.</p></div><label>Ler como atleta do ano<select id="ae-destino" onchange="aeEditor.anoDestino=this.value">${aeAnosDestino().map(y=>`<option value="${y}" ${y===aeEditor.anoDestino?'selected':''}>${y} — ${AE.categorias[AE.categoriaAno(y)]?.label||''}</option>`).join('')}</select></label><p>Marcada: usa o ano escolhido. Desmarcada: usa o ano real. Nenhuma informação do cadastro é alterada.</p><div class="ae-flags">${Object.entries(modulos).map(([k,label])=>`<label><input type="checkbox" data-ae-flag="${k}" ${aeEditor.flags[k]?'checked':''} onchange="aeEditor.flags['${k}']=this.checked">${label}</label>`).join('')}</div><div class="ae-actions"><button type="button" onclick="aeEditor=null;aeRender()">Cancelar</button><button type="button" class="ae-primary" ${aeBusy?'disabled':''} onclick="aeSalvar()">${aeBusy?'Salvando…':'Salvar'}</button></div></section>`:'';
+ const form=aeEditor?`<section class="ae-form"><h3>${aeEditor.editKey?'Editar ano e opções':'Adicionar atletas'}</h3><div class="ae-picker"><label for="ae-search">Atleta(s)</label><input id="ae-search" placeholder="Buscar por apelido, ano ou nome completo" oninput="aeFiltrarOpcoes(this.value)"><div class="ae-picker-scroll" tabindex="0" role="region" aria-label="Lista de atletas"><table id="ae-athletes" class="ae-picker-table"><colgroup><col class="ae-col-check"><col class="ae-col-apelido"><col class="ae-col-ano"><col></colgroup><thead><tr><th scope="col"><span class="ae-sr-only">Selecionar</span></th><th scope="col">Apelido</th><th scope="col">Ano</th><th scope="col">Nome completo</th></tr></thead><tbody>${options}</tbody></table></div><p id="ae-no-matches" ${options?'hidden':''}>Nenhum atleta encontrado.</p></div><label>Ler como atleta do ano — categorias 2027<select id="ae-destino" onchange="aeEditor.anoDestino=this.value">${aeAnosDestino().map(y=>`<option value="${y}" ${y===aeEditor.anoDestino?'selected':''}>${y} — ${AE.categorias[AE.categoriaAno(y)]?.label||'Fora das categorias de 2027'}</option>`).join('')}</select></label><p>Marcada: usa o ano escolhido. Desmarcada: usa o ano real. Nenhuma informação do cadastro é alterada.</p><div class="ae-flags">${Object.entries(modulos).map(([k,label])=>`<label><input type="checkbox" data-ae-flag="${k}" ${aeEditor.flags[k]?'checked':''} onchange="aeEditor.flags['${k}']=this.checked">${label}</label>`).join('')}</div><div class="ae-actions"><button type="button" onclick="aeEditor=null;aeRender()">Cancelar</button><button type="button" class="ae-primary" ${aeBusy?'disabled':''} onclick="aeSalvar()">${aeBusy?'Salvando…':'Salvar'}</button></div></section>`:'';
  const rows=AE.estado.rows.map(r=>{const key=encodeURIComponent(r.atleta_key).replace(/'/g,'%27');const effects=Object.entries(modulos).map(([k,label])=>'<span class="'+(r[k]?'ae-on':'ae-off')+'">'+aeEsc(label)+': '+aeEsc(r[k]?r.ano_destino:r.ano)+'</span>').join('');return `<article class="ae-row"><h3>${aeEsc(r.apelido||r.nome_completo)}<small>Ano real ${aeEsc(r.ano)} → ler como ${aeEsc(r.ano_destino)}</small></h3><p>${aeEsc(r.nome_completo)}</p><div class="ae-effects">${effects}</div><div class="ae-actions"><button onclick="aeEditar(decodeURIComponent('${key}'))">Editar opções</button><button ${aeBusy?'disabled':''} onclick="aeRemover(decodeURIComponent('${key}'))">Remover vínculo</button></div></article>`;}).join('');
- m.innerHTML=`<div class="ae-card"><button class="ae-close" aria-label="Fechar" onclick="closeAtletasExtras()">×</button><h2>Atletas Extras</h2><p>Escolha como o atleta será agrupado em cada módulo. Nascimento, idade, cadastro e dados individuais permanecem reais.</p><p><b>Atletas e Convocação:</b> sempre no ano real. <b>Fotos:</b> aparece no ano real e no escolhido, sem duplicar o cadastro.</p>${AE.estado.error?'<div class="ae-error">'+aeEsc(AE.estado.error)+'</div>':''}${!AE.estado.ready?'<p>Aguardando sincronização. Instale o SQL para iniciar.</p>':''}<div class="ae-actions"><button onclick="AE.load(true).then(aeRender).catch(aeRender)">Atualizar</button><button class="ae-primary" ${!AE.estado.ready?'disabled':''} onclick="aeNovo()">+ Adicionar atletas</button></div>${form}<div class="ae-list">${rows||(AE.estado.ready?'<p>Nenhum atleta extra cadastrado. Todos permanecem nos anos reais.</p>':'')}</div></div>`;
+ m.innerHTML=`<div class="ae-card"><button class="ae-close" aria-label="Fechar" onclick="closeAtletasExtras()">×</button><h2>Atletas Extras</h2><p>Escolha como o atleta será agrupado em cada módulo. Nascimento, idade, cadastro e dados individuais permanecem reais.</p><p><b>Atletas e Convocação:</b> filtros usam o ano escolhido e exibem o ano real. <b>Fotos:</b> aparece no ano real e no escolhido, sem duplicar o cadastro.</p>${AE.estado.error?'<div class="ae-error">'+aeEsc(AE.estado.error)+'</div>':''}${!AE.estado.ready?'<p>Aguardando sincronização. Instale o SQL para iniciar.</p>':''}<div class="ae-actions"><button onclick="AE.load(true).then(aeRender).catch(aeRender)">Atualizar</button><button class="ae-primary" ${!AE.estado.ready?'disabled':''} onclick="aeNovo()">+ Adicionar atletas</button></div>${form}<div class="ae-list">${rows||(AE.estado.ready?'<p>Nenhum atleta extra cadastrado. Todos permanecem nos anos reais.</p>':'')}</div></div>`;
 }
 function aeFiltrarOpcoes(text){const q=AE.nome(text);let count=0;document.querySelectorAll('#ae-athletes tbody tr').forEach(row=>{row.hidden=!!q&&!row.dataset.aeSearch.includes(q);if(!row.hidden)count++;});const empty=document.getElementById('ae-no-matches');if(empty)empty.hidden=count>0;}
 async function aeSalvar(){
@@ -13464,9 +14088,13 @@ function aeRefreshViews(changed){
  if(!banner){banner=document.createElement('div');banner.id='ae-sync-status';banner.className='ae-sync-status';document.body.appendChild(banner);}
  banner.hidden=!AE.estado.error;banner.textContent=AE.estado.error;
  if(!changed)return;aeRender();
+ // Ao carregar, editar ou remover um vínculo, atualiza só as listas visíveis.
+ // Não altera atletas selecionados nem efetua gravações.
+ if(document.querySelector('#atletas-screen.active-screen'))renderAtletasScreen();
+ if(document.getElementById('convocacao-modal')?.style.display==='flex')renderConvocacaoScreen();
  const visible=id=>{const e=document.getElementById(id);return e&&e.style.display!=='none';};
  if(visible('relatorio-psrpse-modal'))renderRelatorioPsrPse();
- if(visible('avd-modal'))aeAvdAtualizarLista();
+ if(visible('avd-modal')&&!spAvdBusy&&!spAvdPendente)aeAvdAtualizarLista();
  if(visible('avd-rel-modal')&&avdRelState.cat)carregarAvdRelatorio();
  if(visible('relatorios-modal'))renderRelatoriosTabela();
  if(visible('relatorio-visualizacao-modal'))renderRelatorioVisualizacaoDocumento();
@@ -13474,12 +14102,12 @@ function aeRefreshViews(changed){
  if(visible('monitoramento-carga-modal'))renderMonitoramentoCargaModal();
  if(visible('fotos-atletas-modal')&&window.__aeFotoCategoria)renderFotosCategoria(window.__aeFotoCategoria);
  if(document.getElementById('grupo-categoria-select'))calcularMediaCategoria();
- ['trabalho','planejamento'].forEach(mod=>Object.keys(AE.categorias).forEach(c=>{const el=document.getElementById((mod==='trabalho'?'td-count-':'ps-count-')+c);if(el){el.textContent=aeAtletasCat(c,mod).length;const panel=el.closest('.td-cat-panel');const extras=panel?.querySelector('.td-extras');if(extras)extras.outerHTML=mod==='trabalho'?renderTrabalhoExtrasHTML(c):renderPlanejamentoExtrasHTML(c);const count=panel?.querySelector('[data-ae-extra-count]');if(count)count.textContent=aeExtrasCat(c,mod).length;}}));
+ ['trabalho','planejamento'].forEach(mod=>Object.keys(spDocsCategorias2027()).forEach(c=>{const el=document.getElementById((mod==='trabalho'?'td-count-':'ps-count-')+c);if(el){el.textContent=spDocsAtletasCat(c,mod).length;const panel=el.closest('.td-cat-panel');const extras=panel?.querySelector('.td-extras');if(extras)extras.outerHTML=mod==='trabalho'?renderTrabalhoExtrasHTML(c):renderPlanejamentoExtrasHTML(c);const count=panel?.querySelector('[data-ae-extra-count]');if(count)count.textContent=spDocsExtrasCat(c,mod).length;}}));
 }
 function aeBoot(){AE.onChange(aeRefreshViews);AE.start();}
 if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',aeBoot);else setTimeout(aeBoot,0);
 
-function aeAnosDestino(){return [...new Set(Object.values(AE.categorias).flatMap(c=>c.anos))].sort();}
+function aeAnosDestino(){const base=[...Object.values(AE.categorias).flatMap(c=>c.anos),...Object.values(spCategorias2026()).flatMap(c=>c.anos)],novos=spAnosCadastrados2027([...(excelData||[]),...sp2027AnosExtras()]).filter(y=>+y>=1900&&+y<=2200),max=Math.max(2019,new Date().getFullYear(),...novos.map(Number)),todos=new Set([...base,...novos]);for(let a=2019;a<=Math.min(max,2200);a++)todos.add(String(a));return [...todos].sort();}
 function aeSelecionarOpcao(input){
  if(!aeEditor||aeEditor.editKey||input.disabled)return;
  const keys=new Set(aeEditor.keys);if(input.checked)keys.add(input.value);else keys.delete(input.value);aeEditor.keys=[...keys];input.closest('tr').classList.toggle('ae-picked',input.checked);
@@ -14588,8 +15216,24 @@ async function tpCarregarProjeto(nome){
 function atletasEscaparHtml(value){
  return String(value==null?'':value).replace(/[&<>"']/g,ch=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#039;'}[ch]));
 }
-function atletasCategoriasConfiguradas(){
- return (typeof AE!=='undefined'&&AE&&AE.categorias&&typeof AE.categorias==='object')?AE.categorias:{};
+let spAtletasCategoriaAtiva='';
+// Atletas e Convocação usam o ano de participação somente no filtro.
+// O ano exibido e os dados salvos do atleta continuam sendo o ano real.
+function spAnoFiltroAtletaConvocacao(row){
+ const real=String(aeIdRow(row).ano||'').trim();
+ if(!AE.estado.ready)return real;
+ const destino=String(AE.vinculo(aeIdRow(row))?.ano_destino||'').trim();
+ return /^\d{4}$/.test(destino)?destino:real;
+}
+function atletasCategoriasConfiguradas(){return sp2027CategoriasComExtras();}
+function spAtletasAtualizarAnos(){
+ const el=document.querySelector('#atletas-screen .atletas-years-checks');
+ const assinatura=el?.dataset.spAnos;
+ sp2027AtualizarCaixasAnos(el,[...(excelData||[]),...sp2027AnosExtras()],'year-chk',atletasAnosManuaisAlterados);
+ if(el&&el.dataset.spAnos!==assinatura&&spAtletasCategoriaAtiva){
+  const cat=atletasCategoriasConfiguradas()[spAtletasCategoriaAtiva];
+  if(cat)el.querySelectorAll('.year-chk').forEach(c=>c.checked=cat.anos.map(String).includes(String(c.value)));
+ }
 }
 function atletasObterAnosSelecionados(){return Array.from(document.querySelectorAll('.year-chk:checked')).map(el=>String(el.value));}
 function atletasConjuntosIguais(a,b){const x=[...new Set((a||[]).map(String))].sort(),y=[...new Set((b||[]).map(String))].sort();return x.length===y.length&&x.every((v,i)=>v===y[i]);}
@@ -14607,11 +15251,13 @@ function atletasAtualizarSelectCategoria(){
   select.dataset.signature=signature;if(old&&Array.from(select.options).some(o=>o.value===old))select.value=old;
  }
  const exact=atletasCategoriaExataDosAnos(atletasObterAnosSelecionados());
- if(exact)select.value=exact.id;
+ if(spAtletasCategoriaAtiva&&cats[spAtletasCategoriaAtiva])select.value=spAtletasCategoriaAtiva;
+ else if(exact)select.value=exact.id;
  else if(atletasObterAnosSelecionados().length)select.value='__manual__';
  else select.value='';
 }
 function atletasCategoriaSelecionada(id){
+ spAtletasCategoriaAtiva=(id&&id!=='__manual__')?id:'';
  const checks=Array.from(document.querySelectorAll('.year-chk'));
  if(id==='')checks.forEach(c=>c.checked=false);
  else if(id!=='__manual__'){
@@ -14619,14 +15265,16 @@ function atletasCategoriaSelecionada(id){
  }
  atletasAtualizarSelectCategoria();renderAtletasScreen();
 }
-function atletasAnosManuaisAlterados(){atletasAtualizarSelectCategoria();renderAtletasScreen();}
+function atletasAnosManuaisAlterados(){spAtletasCategoriaAtiva='';atletasAtualizarSelectCategoria();renderAtletasScreen();}
 function atletasIndicesFiltradosPeloFiltroAtual(){
  const anos=atletasObterAnosSelecionados();
  return (excelData||[]).map((row,index)=>({row,index})).filter(({row})=>{
   const key=Object.keys(row||{}).find(k=>String(k).toLowerCase().trim()==='ano');const year=key?String(row[key]||'').trim():'';
-  return !anos.length||anos.includes(year);
+  const anoFiltro=spAnoFiltroAtletaConvocacao(row);
+  return (!spAtletasCategoriaAtiva||spCategoriaAno2027(anoFiltro)===spAtletasCategoriaAtiva)&&(!anos.length||anos.includes(anoFiltro));
  }).map(x=>x.index);
 }
+
 // Posição de exibição: usa a coluna primária, nunca a secundária.
 function atletasPosicaoPrimaria(row){
  const keys=Object.keys(row||{}),normaliza=k=>String(k).normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().replace(/[_\s]+/g,' ').trim();
@@ -14648,13 +15296,16 @@ function atletasNomeExibicao(row){
  return String(nickname||full||'Sem Nome').trim();
 }
 function renderAtletasScreen(){
+ spAtletasAtualizarAnos();
  atletasAtualizarSelectCategoria();
  const selectedYears=atletasObterAnosSelecionados();
  const posLists={goleiros:document.getElementById('list-goleiros'),zagueiros:document.getElementById('list-zagueiros'),laterais:document.getElementById('list-laterais'),volantes:document.getElementById('list-volantes'),meias:document.getElementById('list-meias'),atacantes:document.getElementById('list-atacantes'),extremos:document.getElementById('list-extremos'),outros:document.getElementById('list-outros')};
  Object.values(posLists).forEach(el=>{if(el)el.innerHTML='';});
  (excelData||[]).forEach((row,globalIndex)=>{
   const yearKey=Object.keys(row||{}).find(k=>String(k).toLowerCase().trim()==='ano'),year=yearKey?String(row[yearKey]||'').trim():'';
-  if(selectedYears.length&&!selectedYears.includes(year))return;
+  const anoFiltro=spAnoFiltroAtletaConvocacao(row);
+  if(spAtletasCategoriaAtiva&&spCategoriaAno2027(anoFiltro)!==spAtletasCategoriaAtiva)return;
+  if(selectedYears.length&&!selectedYears.includes(anoFiltro))return;
   const name=atletasNomeExibicao(row);
   const pos=atletasPosicaoPrimaria(row).normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase();
   let target='outros';
@@ -14680,6 +15331,7 @@ function renderAtletasScreen(){
  if(selectedAthleteIndex!==null&&selectedAthleteIndex!==undefined)setTimeout(()=>mostrarCardAtletaSelecionado(selectedAthleteIndex),0);
  else esconderTooltipAtletaCadastro();
 }
+
 function atletasPosicoesPrincipais(){
  return [
   {label:'Goleiro',pos1:'Goleiro'},
@@ -15103,14 +15755,15 @@ function atletasMapaImprimirPrincipal(){
 
 
 /* Ficha da aba Atletas. Reutiliza a Ficha Completa existente do SP apenas com leituras. */
-let spFichaEstado={index:null,row:null,modo:'simplificada',request:0,htmlCompleta:'',htmlFisico:'',rascunho:[],frame:null,gerando:false};
+let spFichaEstado={index:null,row:null,modo:'simplificada',referencia:'2027',request:0,htmlCompleta:'',htmlFisico:'',rascunho:[],frame:null,gerando:false};
 function openFichaAtleta(index){
  if(index===null||index===undefined||!excelData[index]){alert('Selecione um atleta na lista primeiro.');return;}
  const seq=spFichaEstado.request+1;
- spFichaEstado={index,row:excelData[index],modo:'simplificada',request:seq,htmlCompleta:'',htmlFisico:'',rascunho:[],frame:null,gerando:false};
+ spFichaEstado={index,row:excelData[index],modo:'simplificada',referencia:'2027',request:seq,htmlCompleta:'',htmlFisico:'',rascunho:[],frame:null,gerando:false};
  spFichaAtualizarAbas();spFichaRenderSimplificada(index);
 }
 function spFichaAtualizarAbas(){
+ spFichaAtualizarReferencia();
  document.querySelectorAll('#fichaModal [data-sp-ficha-modo]').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset.spFichaModo===spFichaEstado.modo)));
 }
 function spFichaCapturarRascunho(){
@@ -15132,13 +15785,13 @@ function spFichaMudarModo(modo){
  spFichaCarregarCompleta();
 }
 async function spFichaCarregarCompleta(){
- const estado=spFichaEstado,index=estado.index,row=estado.row,seq=++estado.request,body=document.getElementById('fichaModalBody');
+ const estado=spFichaEstado,index=estado.index,row=estado.row,temporada=estado.referencia||'2027',seq=++estado.request,body=document.getElementById('fichaModalBody');
  body.innerHTML='<div class="sp-ficha-status" role="status">Carregando a ficha completa…</div>';
  function atual(){return spFichaEstado===estado&&estado.request===seq&&estado.modo==='completa'&&document.getElementById('fichaModal').style.display!=='none'&&excelData[index]===row;}
  try{
   // Mesmo registro e consultas da ficha completa já existente no SP: não há gravação.
   await AE.load();if(!atual())return;
-  const atleta=fichaCompletaTodosAtletas().find(a=>a.index===index);if(!atleta)throw new Error('Não foi possível localizar os dados deste atleta.');
+  const atleta=fichaCompletaTodosAtletas(temporada).find(a=>a.index===index);if(!atleta)throw new Error('Não foi possível localizar os dados deste atleta.');
   const [checkResult,rowsResult]=await Promise.allSettled([
    _supabase.from('avaliacao_diaria_notas').select('anular_pse').limit(1),
    aeAvdLerTabela('avaliacao_diaria_notas','','')
@@ -15149,7 +15802,7 @@ async function spFichaCarregarCompleta(){
    avdErro:rowsResult.status==='fulfilled'?'':fichaCompletaErroTexto(rowsResult.reason,'Não foi possível carregar as faltas da Avaliação Diária.'),
    pseAnularDisponivel:checkResult.status==='fulfilled'&&!checkResult.value.error&&rowsResult.status==='fulfilled'
   };
-  const html=await fichaCompletaMontarRelatorio(atleta,avdState);
+  const html=await fichaCompletaMontarRelatorio(atleta,avdState,temporada);
   if(!atual())return;estado.htmlCompleta=html;spFichaMostrarCompleta(html);
  }catch(e){
   if(!atual())return;console.warn('Ficha completa indisponível:',e);
@@ -15352,7 +16005,7 @@ function spFichaImprimir(){
 
 
 /* Coordenação e relatório de trabalhos — armazenamento no Supabase. */
-const CT_CATS=['sub11','sub12','sub13','sub16'];
+const CT_CATS=['sub12','sub13','sub15'];
 let ctUi={coord:null,diario:null,relatorio:null};
 function ctEsc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function ctClone(v){return JSON.parse(JSON.stringify(v));}
@@ -15380,10 +16033,10 @@ function ctValidarBanco(o){
  }
  return true;
 }
-function ctHoje(){return trabalhoDataLocalISO(new Date());}
+function ctHoje(){const hoje=trabalhoDataLocalISO(new Date());return hoje.startsWith('2027-')?hoje:'2027-01-01';}
 function ctDataValida(s){if(!/^\d{4}-\d{2}-\d{2}$/.test(s))return false;const [y,m,d]=s.split('-').map(Number),dt=new Date(y,m-1,d);return y>=1900&&y<=2200&&dt.getFullYear()===y&&dt.getMonth()===m-1&&dt.getDate()===d;}
 function ctDataBR(d){return d.split('-').reverse().join('/');}
-function ctLabel(c){return categoriasTrabalhoDiarioConfig()[c]?.label||c;}
+function ctLabel(c){return spDocsCategorias2027()[c]?.label||c;}
 function ctCabecalho(t,sub){return `<header class="ct-head"><div><h2>${ctEsc(t)}</h2><p>${ctEsc(sub)}</p></div><button type="button" class="ct-close" data-ct="fechar" aria-label="Fechar">×</button></header>`;}
 function ctCriarModal(id,html){let m=document.getElementById(id);if(!m){m=document.createElement('div');m.id=id;m.className='ct-overlay';document.body.appendChild(m);}m.innerHTML=html;m.style.display='flex';return m;}
 function ctSelectCats(value){return CT_CATS.map(c=>`<option value="${c}" ${value===c?'selected':''}>${ctEsc(ctLabel(c))}</option>`).join('');}
@@ -15411,10 +16064,10 @@ function ctRenderCoord(){const u=ctUi.coord,c=u.cfg;
 function ctRenderDiario(rec){const u=ctUi.diario,c=u.cfg,vals=rec?.valores||{},pde=rec?.pde||{quantidade:0,conteudo:''};
  const sections=[['fisico','Conteúdo físico'],['geral','Conteúdo geral'],['tecnico','Relatório técnico']].map(([sec,title])=>`<section class="ct-section"><h3>${title}</h3><div class="ct-entry-grid">${c.itens.filter(i=>i.sec===sec&&(i.ativo||vals[i.id])).map(i=>`<label class="ct-entry"><span>${ctEsc(i.nome)}${i.ativo?'':' <small>(inativa — registro anterior)</small>'}</span><input type="number" inputmode="numeric" min="0" max="99999" step="1" placeholder="0" data-ct-value="${i.id}" value="${vals[i.id]||''}" aria-label="Quantidade: ${ctEsc(i.nome)}"></label>`).join('')||'<p>Não há atividades ativas.</p>'}</div></section>`).join('');
  const m=ctCriarModal('ct-diario-modal',`<div class="ct-card">${ctCabecalho('Inserir atividades diárias — '+ctLabel(u.cat),'Informe números para o dia escolhido. Salvar atualiza apenas esta categoria e data.')}
- <div class="ct-body"><div class="ct-toolbar"><label>Data <input id="ct-dia" type="date" value="${u.dia}"></label><span class="ct-badge">Dados salvos no Supabase</span></div><p class="ct-hint">Deixe em branco os conteúdos não realizados. Para editar um dia já salvo, selecione a data.</p>${sections}<section class="ct-section"><h3>PDE</h3><div class="ct-toolbar"><label>Quantidade<input id="ct-pde-q" type="number" min="0" max="99999" step="1" inputmode="numeric" value="${pde.quantidade||''}" placeholder="0"></label><label class="ct-grow">Conteúdo realizado<input id="ct-pde-text" maxlength="1000" value="${ctEsc(pde.conteudo)}" placeholder="Descrição do conteúdo"></label></div></section></div>
+ <div class="ct-body"><div class="ct-toolbar"><label>Data <input id="ct-dia" type="date" min="2027-01-01" max="2027-12-31" value="${u.dia}"></label><span class="ct-badge">Dados salvos no Supabase</span></div><p class="ct-hint">Deixe em branco os conteúdos não realizados. Para editar um dia já salvo, selecione a data.</p>${sections}<section class="ct-section"><h3>PDE</h3><div class="ct-toolbar"><label>Quantidade<input id="ct-pde-q" type="number" min="0" max="99999" step="1" inputmode="numeric" value="${pde.quantidade||''}" placeholder="0"></label><label class="ct-grow">Conteúdo realizado<input id="ct-pde-text" maxlength="1000" value="${ctEsc(pde.conteudo)}" placeholder="Descrição do conteúdo"></label></div></section></div>
  <footer class="ct-footer"><button type="button" data-ct="salvar">Salvar dia</button><button type="button" class="ct-danger" data-ct="excluir">Excluir lançamento deste dia</button><button type="button" class="ct-secondary" data-ct="fechar">Fechar</button></footer></div>`);
  m.oninput=e=>{if(e.target.id!=='ct-dia')u.dirty=true;};
- m.onchange=e=>{if(e.target.id!=='ct-dia')return;const d=e.target.value;if(!ctDataValida(d)){alert('Informe uma data válida.');e.target.value=u.dia;return;}if(u.dirty&&!confirm('Há alterações não salvas. Descartar e abrir outra data?')){e.target.value=u.dia;return;}ctTrocarDia(d,u,m,e.target);};
+ m.onchange=e=>{if(e.target.id!=='ct-dia')return;const d=e.target.value;if(!ct2027Data(d)){alert('Selecione uma data de 2027.');e.target.value=u.dia;return;}if(u.dirty&&!confirm('Há alterações não salvas. Descartar e abrir outra data?')){e.target.value=u.dia;return;}ctTrocarDia(d,u,m,e.target);};
  m.onclick=e=>{const b=e.target.closest('[data-ct]');if(!b)return;if(b.dataset.ct==='fechar'){if(u.dirty&&!confirm('Descartar alterações não salvas?'))return;m.style.display='none';ctUi.diario=null;}else if(b.dataset.ct==='salvar')ctDiarioSalvar();else if(b.dataset.ct==='excluir')ctDiarioExcluir();};
 }
 function ctMeses(cat,db){return [...new Set(Object.keys(db.dias[cat]).filter(d=>{const r=db.dias[cat][d];return Object.values(r.valores).some(n=>n>0)||r.pde.quantidade>0;}).map(d=>d.slice(0,7)))].sort().reverse();}
@@ -15484,24 +16137,24 @@ function ctValidarConfig(cat,cfg){const db=ctInicial();db.configs[cat]=cfg;if(!c
 function ctValidarDia(cat,cfg,data,reg){const db=ctInicial();db.configs[cat]=cfg;db.dias[cat][data]=reg;if(!ctValidarBanco(db))throw new Error('O lançamento encontrado no Supabase é incompatível com a configuração. Nenhuma alteração foi feita.');}
 async function ctBuscarConfig(cat){
  if(!CT_CATS.includes(cat))throw Error('Categoria inválida.');let r;
- try{r=await _supabase.from(CT_TABELA_CONFIG).select('dados,revisao').eq('categoria',cat).maybeSingle();}catch(e){throw ctFalhaNuvem();}if(r.error)throw ctFalhaNuvem();
+ try{r=await _supabase.from(CT_TABELA_CONFIG).select('dados,revisao').eq('categoria',ct2027Chave(cat)).maybeSingle();}catch(e){throw ctFalhaNuvem();}if(r.error)throw ctFalhaNuvem();
  if(!r.data)return {cfg:ctConfigPadrao(),rev:null};const cfg=ctAjustarIndividuais(ctClone(r.data.dados)),rev=Number(r.data.revisao);if(!Number.isSafeInteger(rev)||rev<1)throw Error('Revisão inválida no Supabase.');ctValidarConfig(cat,cfg);return {cfg:ctClone(cfg),rev};
 }
-async function ctBuscarDia(cat,data,cfg){let r;try{r=await _supabase.from(CT_TABELA_DIAS).select('dados,revisao').eq('categoria',cat).eq('data',data).maybeSingle();}catch(e){throw ctFalhaNuvem();}if(r.error)throw ctFalhaNuvem();if(!r.data)return {record:null,rev:null};
+async function ctBuscarDia(cat,data,cfg){ct2027ExigirData(data);if(!ct2027Chave(cat))throw Error('Categoria inválida.');let r;try{r=await _supabase.from(CT_TABELA_DIAS).select('dados,revisao').eq('categoria',ct2027Chave(cat)).eq('data',data).maybeSingle();}catch(e){throw ctFalhaNuvem();}if(r.error)throw ctFalhaNuvem();if(!r.data)return {record:null,rev:null};
  const rev=Number(r.data.revisao);if(!Number.isSafeInteger(rev)||rev<1)throw Error('Revisão inválida no Supabase.');ctValidarDia(cat,cfg,data,r.data.dados);return {record:ctClone(r.data.dados),rev};
 }
-async function ctListarDias(cat,cfg){const dias={},limite=500;for(let start=0;;start+=limite){let r;try{r=await _supabase.from(CT_TABELA_DIAS).select('data,dados').eq('categoria',cat).order('data',{ascending:true}).range(start,start+limite-1);}catch(e){throw ctFalhaNuvem();}if(r.error||!Array.isArray(r.data))throw ctFalhaNuvem();for(const row of r.data){ctValidarDia(cat,cfg,row.data,row.dados);dias[row.data]=ctClone(row.dados);}if(r.data.length<limite)break;}return dias;}
-async function ctGravarLinha(tabela,chaves,dados,rev){let r;try{
+async function ctListarDias(cat,cfg){const dias={},limite=500;for(let start=0;;start+=limite){let r;try{r=await _supabase.from(CT_TABELA_DIAS).select('data,dados').eq('categoria',ct2027Chave(cat)).gte('data','2027-01-01').lte('data','2027-12-31').order('data',{ascending:true}).range(start,start+limite-1);}catch(e){throw ctFalhaNuvem();}if(r.error||!Array.isArray(r.data))throw ctFalhaNuvem();for(const row of r.data){if(!ct2027Data(row.data))continue;ctValidarDia(cat,cfg,row.data,row.dados);dias[row.data]=ctClone(row.dados);}if(r.data.length<limite)break;}return dias;}
+async function ctGravarLinha(tabela,chaves,dados,rev){if(!ct2027Chave(chaves.categoria))throw Error('Categoria inválida.');if(tabela===CT_TABELA_DIAS)ct2027ExigirData(chaves.data);chaves={...chaves,categoria:ct2027Chave(chaves.categoria)};let r;try{
  if(rev===null){r=await _supabase.from(tabela).insert({...chaves,dados}).select('revisao').single();}
  else{let q=_supabase.from(tabela).update({dados});for(const [k,v] of Object.entries(chaves))q=q.eq(k,v);r=await q.eq('revisao',rev).select('revisao').maybeSingle();}
  }catch(e){throw ctFalhaNuvem();}
  if(r.error){if(r.error.code==='23505')throw Error('Este registro foi criado em outro dispositivo. Reabra para evitar sobrescrever.');throw ctFalhaNuvem();}
  if(!r.data)throw Error('Este registro foi alterado em outro dispositivo. Reabra para evitar sobrescrever.');const next=Number(r.data.revisao);if(!Number.isSafeInteger(next)||next<1)throw Error('Resposta inválida do banco. Reabra e confira antes de salvar novamente.');return next;
 }
-async function ctExcluirLinha(cat,data,rev){let r;try{r=await _supabase.from(CT_TABELA_DIAS).delete().eq('categoria',cat).eq('data',data).eq('revisao',rev).select('revisao').maybeSingle();}catch(e){throw ctFalhaNuvem();}if(r.error)throw ctFalhaNuvem();if(!r.data)throw Error('Este registro foi alterado ou excluído em outro dispositivo. Reabra-o antes de excluir.');}
+async function ctExcluirLinha(cat,data,rev){ct2027ExigirData(data);if(!ct2027Chave(cat))throw Error('Categoria inválida.');let r;try{r=await _supabase.from(CT_TABELA_DIAS).delete().eq('categoria',ct2027Chave(cat)).eq('data',data).eq('revisao',rev).select('revisao').maybeSingle();}catch(e){throw ctFalhaNuvem();}if(r.error)throw ctFalhaNuvem();if(!r.data)throw Error('Este registro foi alterado ou excluído em outro dispositivo. Reabra-o antes de excluir.');}
 function ctBusy(modal,on){if(!modal)return;modal.setAttribute('aria-busy',on?'true':'false');modal.querySelectorAll('button,input,select,textarea').forEach(el=>{if(on){el.dataset.ctBeforeDisabled=el.disabled?'1':'0';el.disabled=true;}else if(el.dataset.ctBeforeDisabled!==undefined){el.disabled=el.dataset.ctBeforeDisabled==='1';delete el.dataset.ctBeforeDisabled;}});}
 function ctTelaCarregando(id,titulo){const m=ctCriarModal(id,`<div class="ct-card">${ctCabecalho(titulo,'Carregando dados do Supabase…')}<div class="ct-body" role="status">Aguarde…</div></div>`);return m;}
-async function ctModalCoord(){const ticket={loading:true};ctUi.coord=ticket;const m=ctTelaCarregando('ct-coord-modal','Coordenação');m.onclick=e=>{if(e.target.closest('[data-ct="fechar"]')){m.style.display='none';if(ctUi.coord===ticket)ctUi.coord=null;}};try{const {cfg,rev}=await ctBuscarConfig('sub11');if(ctUi.coord!==ticket)return;ctUi.coord={cat:'sub11',cfg,rev,dirty:false,busy:false};ctRenderCoord();}catch(e){if(ctUi.coord===ticket){m.style.display='none';ctUi.coord=null;alert(e.message);}}}
+async function ctModalCoord(){const ticket={loading:true};ctUi.coord=ticket;const m=ctTelaCarregando('ct-coord-modal','Coordenação');m.onclick=e=>{if(e.target.closest('[data-ct="fechar"]')){m.style.display='none';if(ctUi.coord===ticket)ctUi.coord=null;}};try{const {cfg,rev}=await ctBuscarConfig('sub12');if(ctUi.coord!==ticket)return;ctUi.coord={cat:'sub12',cfg,rev,dirty:false,busy:false};ctRenderCoord();}catch(e){if(ctUi.coord===ticket){m.style.display='none';ctUi.coord=null;alert(e.message);}}}
 async function ctTrocarCategoriaCoord(next,u,m,select){if(u.busy)return;u.busy=true;ctBusy(m,true);try{const {cfg,rev}=await ctBuscarConfig(next);if(ctUi.coord!==u)return;ctUi.coord={cat:next,cfg,rev,dirty:false,busy:false};ctRenderCoord();}catch(e){select.value=u.cat;alert(e.message);}finally{u.busy=false;if(ctUi.coord===u)ctBusy(m,false);}}
 async function ctCoordSalvar(){const u=ctUi.coord;if(!u||u.busy)return;const c=ctClone(u.cfg),m=document.getElementById('ct-coord-modal');try{
  for(const g of c.grupos){g.nome=String(g.nome).trim();if(!g.nome)throw Error('Informe o nome de todos os grupos.');for(const k of g.sec==='fisico'?['meta']:['min','max']){if(g[k]===''||!Number.isFinite(Number(g[k]))||Number(g[k])<0||Number(g[k])>100)throw Error('Informe percentuais entre 0 e 100.');g[k]=Number(g[k]);}if(g.sec==='geral'&&g.min>g.max)throw Error('O mínimo não pode ser maior que o máximo.');}
@@ -15513,7 +16166,7 @@ async function ctCoordSalvar(){const u=ctUi.coord;if(!u||u.busy)return;const c=c
 async function ctAbrirDiario(cat){if(!CT_CATS.includes(cat))return;const ticket={loading:true};ctUi.diario=ticket;const m=ctTelaCarregando('ct-diario-modal','Inserir atividades diárias — '+ctLabel(cat));m.onclick=e=>{if(e.target.closest('[data-ct="fechar"]')){m.style.display='none';if(ctUi.diario===ticket)ctUi.diario=null;}};try{const dia=ctHoje(),{cfg,rev:configRev}=await ctBuscarConfig(cat),{record,rev}=await ctBuscarDia(cat,dia,cfg);if(ctUi.diario!==ticket)return;ctUi.diario={cat,dia,cfg,configRev,rev,dirty:false,busy:false};ctRenderDiario(record);}catch(e){if(ctUi.diario===ticket){m.style.display='none';ctUi.diario=null;alert(e.message);}}}
 async function ctTrocarDia(d,u,m,input){if(u.busy)return;u.busy=true;ctBusy(m,true);try{const {cfg,rev:configRev}=await ctBuscarConfig(u.cat),{record,rev}=await ctBuscarDia(u.cat,d,cfg);if(ctUi.diario!==u)return;u.dia=d;u.cfg=cfg;u.configRev=configRev;u.rev=rev;u.dirty=false;u.busy=false;ctRenderDiario(record);}catch(e){input.value=u.dia;alert(e.message);}finally{u.busy=false;if(ctUi.diario===u)ctBusy(m,false);}}
 async function ctDiarioSalvar(){const u=ctUi.diario,m=document.getElementById('ct-diario-modal');if(!u||u.busy)return;try{
- if(!ctDataValida(u.dia))throw Error('Informe uma data válida.');const valores={};m.querySelectorAll('[data-ct-value]').forEach(el=>{const n=ctInt(el.value);if(Number.isNaN(n))throw Error('Use apenas quantidades inteiras entre 0 e 99999.');if(n)valores[el.dataset.ctValue]=n;});
+ ct2027ExigirData(u.dia);const valores={};m.querySelectorAll('[data-ct-value]').forEach(el=>{const n=ctInt(el.value);if(Number.isNaN(n))throw Error('Use apenas quantidades inteiras entre 0 e 99999.');if(n)valores[el.dataset.ctValue]=n;});
  const q=ctInt(m.querySelector('#ct-pde-q').value),conteudo=m.querySelector('#ct-pde-text').value.trim();if(Number.isNaN(q))throw Error('A quantidade do PDE deve ser um número inteiro não negativo.');if(conteudo&&!q)throw Error('Informe uma quantidade para o PDE ou apague a descrição.');if(!Object.keys(valores).length&&!q)throw Error('Informe pelo menos uma atividade ou quantidade de PDE. Para apagar um dia, use Excluir lançamento deste dia.');
  const record={valores,pde:{quantidade:q||0,conteudo}};ctValidarDia(u.cat,u.cfg,u.dia,record);u.busy=true;ctBusy(m,true);
  const atual=await ctBuscarConfig(u.cat);if(atual.rev!==u.configRev)throw Error('A Coordenação alterou esta categoria. Reabra o lançamento para carregar as atividades atualizadas.');
